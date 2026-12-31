@@ -98,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     private fun bindInitialValues() {
         binding.switchMaster.isChecked = prefs.isMasterEnabled
         binding.switchAutoMute.isChecked = prefs.autoMuteEnabled
+        binding.switchAutoPauseOnAdEnd.isChecked = prefs.autoPauseOnAdEndEnabled
         binding.switchScreenCover.isChecked = prefs.screenCoverEnabled
         binding.switchVibrateOnEnd.isChecked = prefs.vibrateOnEndEnabled
         binding.switchDiagnosticMode.isChecked = prefs.diagnosticModeEnabled
@@ -164,6 +165,9 @@ class MainActivity : AppCompatActivity() {
         }
         binding.switchAutoMute.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoMuteEnabled = isChecked
+        }
+        binding.switchAutoPauseOnAdEnd.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoPauseOnAdEndEnabled = isChecked
         }
         binding.switchScreenCover.setOnCheckedChangeListener { _, isChecked ->
             prefs.screenCoverEnabled = isChecked

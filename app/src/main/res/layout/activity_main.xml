@@ -407,6 +407,14 @@
                     android:textColor="@color/text_primary" />
 
                 <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchAutoPauseOnAdEnd"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="広告終了後に自動で一時停止"
+                    android:textColor="@color/text_primary" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
                     android:id="@+id/switchScreenCover"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

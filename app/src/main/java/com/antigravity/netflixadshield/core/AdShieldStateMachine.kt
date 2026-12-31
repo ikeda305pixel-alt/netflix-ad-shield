@@ -9,22 +9,32 @@ enum class DeactivateReason {
     SERVICE_DISABLED
 }
 
+enum class ShieldPhase {
+    CONTENT,
+    AD_PLAYING
+}
+
 sealed class ShieldAction {
     data class Activate(val signal: String?) : ShieldAction()
     data class Keep(val elapsedMs: Long, val signal: String?) : ShieldAction()
-    data class Deactivate(val reason: DeactivateReason) : ShieldAction()
+    data class Deactivate(
+        val reason: DeactivateReason,
+        val shouldAutoPause: Boolean = false
+    ) : ShieldAction()
     data object NoOp : ShieldAction()
 }
 
 /**
  * Deterministic finite state machine managing ad-shield activation, end-debounce,
- * failsafe maximum timeout, manual 1-tap override cooldown, and immediate cleanup.
+ * one-shot auto-pause on AD_PLAYING -> CONTENT transition, failsafe maximum timeout,
+ * manual 1-tap override cooldown, and immediate cleanup.
  */
 class AdShieldStateMachine(
     private var endDebounceMs: Long = 1800L,
     private var maxShieldMs: Long = 90_000L,
     private var manualCooldownMs: Long = 15_000L,
-    private var timeoutCooldownMs: Long = 10_000L
+    private var timeoutCooldownMs: Long = 10_000L,
+    private var autoPauseOnAdEnd: Boolean = true
 ) {
     private var active: Boolean = false
     private var startedAtMs: Long = 0L
@@ -32,12 +42,23 @@ class AdShieldStateMachine(
     private var lastSignal: String? = null
     private var cooldownUntilMs: Long = 0L
 
-    fun updateThresholds(endDebounceMs: Long, maxShieldMs: Long) {
+    fun updateThresholds(
+        endDebounceMs: Long,
+        maxShieldMs: Long,
+        autoPauseOnAdEnd: Boolean = this.autoPauseOnAdEnd
+    ) {
         this.endDebounceMs = endDebounceMs.coerceAtLeast(300L)
         this.maxShieldMs = maxShieldMs.coerceAtLeast(10_000L)
+        this.autoPauseOnAdEnd = autoPauseOnAdEnd
+    }
+
+    fun setAutoPauseOnAdEnd(enabled: Boolean) {
+        this.autoPauseOnAdEnd = enabled
     }
 
     fun isActive(): Boolean = active
+
+    fun currentPhase(): ShieldPhase = if (active) ShieldPhase.AD_PLAYING else ShieldPhase.CONTENT
 
     fun onScan(
         nowMs: Long,
@@ -47,7 +68,7 @@ class AdShieldStateMachine(
         if (!isNetflixForeground) {
             return if (active) {
                 resetActive()
-                ShieldAction.Deactivate(DeactivateReason.APP_LEFT)
+                ShieldAction.Deactivate(DeactivateReason.APP_LEFT, shouldAutoPause = false)
             } else {
                 ShieldAction.NoOp
             }
@@ -58,7 +79,7 @@ class AdShieldStateMachine(
             if (elapsed >= maxShieldMs) {
                 resetActive()
                 cooldownUntilMs = nowMs + timeoutCooldownMs
-                return ShieldAction.Deactivate(DeactivateReason.TIMEOUT_FAILSAFE)
+                return ShieldAction.Deactivate(DeactivateReason.TIMEOUT_FAILSAFE, shouldAutoPause = false)
             }
 
             if (detection.isAdDetected) {
@@ -72,13 +93,16 @@ class AdShieldStateMachine(
             val missingForMs = (nowMs - lastDetectedAtMs).coerceAtLeast(0L)
             return if (missingForMs >= endDebounceMs) {
                 resetActive()
-                ShieldAction.Deactivate(DeactivateReason.AD_ENDED)
+                ShieldAction.Deactivate(
+                    reason = DeactivateReason.AD_ENDED,
+                    shouldAutoPause = autoPauseOnAdEnd
+                )
             } else {
                 ShieldAction.Keep(elapsed, lastSignal)
             }
         }
 
-        // Currently IDLE
+        // Currently IDLE (CONTENT)
         if (nowMs < cooldownUntilMs) {
             return ShieldAction.NoOp
         }

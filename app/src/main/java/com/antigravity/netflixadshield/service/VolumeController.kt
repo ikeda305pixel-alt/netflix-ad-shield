@@ -3,9 +3,11 @@ package com.antigravity.netflixadshield.service
 import android.content.Context
 import android.media.AudioManager
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.KeyEvent
 
 /**
  * Safely mutes STREAM_MUSIC during ads and restores the exact prior volume on release.
@@ -57,6 +59,30 @@ class VolumeController(context: Context) {
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
         } catch (_: SecurityException) {
             // Fail safely
+        }
+    }
+
+    fun dispatchMediaPause() {
+        try {
+            val eventTime = SystemClock.uptimeMillis()
+            val downEvent = KeyEvent(
+                eventTime,
+                eventTime,
+                KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                0
+            )
+            val upEvent = KeyEvent(
+                eventTime,
+                eventTime,
+                KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                0
+            )
+            audioManager.dispatchMediaKeyEvent(downEvent)
+            audioManager.dispatchMediaKeyEvent(upEvent)
+        } catch (_: Exception) {
+            // Fail safely if OEM or audio session rejects media key dispatch
         }
     }
 

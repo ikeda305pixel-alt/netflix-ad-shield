@@ -17,6 +17,10 @@ class ShieldPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_MUTE, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_MUTE, value).apply()
 
+    var autoPauseOnAdEndEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PAUSE_ON_AD_END, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_PAUSE_ON_AD_END, value).apply()
+
     var screenCoverEnabled: Boolean
         get() = prefs.getBoolean(KEY_SCREEN_COVER, true)
         set(value) = prefs.edit().putBoolean(KEY_SCREEN_COVER, value).apply()
@@ -55,6 +59,7 @@ class ShieldPreferences(context: Context) {
         private const val PREFS_NAME = "netflix_ad_shield_prefs"
         private const val KEY_MASTER_ENABLED = "master_enabled"
         private const val KEY_AUTO_MUTE = "auto_mute"
+        private const val KEY_AUTO_PAUSE_ON_AD_END = "auto_pause_on_ad_end"
         private const val KEY_SCREEN_COVER = "screen_cover"
         private const val KEY_VIBRATE_ON_END = "vibrate_on_end"
         private const val KEY_MAX_SHIELD_SEC = "max_shield_sec"

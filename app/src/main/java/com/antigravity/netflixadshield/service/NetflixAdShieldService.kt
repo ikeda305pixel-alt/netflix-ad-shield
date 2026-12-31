@@ -12,6 +12,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.antigravity.netflixadshield.core.AdDetectionEngine
+import com.antigravity.netflixadshield.core.AdEndTransitionRunner
 import com.antigravity.netflixadshield.core.AdShieldStateMachine
 import com.antigravity.netflixadshield.core.DeactivateReason
 import com.antigravity.netflixadshield.core.ShieldAction
@@ -41,6 +42,10 @@ class NetflixAdShieldService : AccessibilityService() {
     private val detectionEngine = AdDetectionEngine()
     private val stateMachine = AdShieldStateMachine()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val endTransitionRunner = AdEndTransitionRunner(
+        scope = serviceScope,
+        unmuteDelayMs = AUTO_PAUSE_UNMUTE_DELAY_MS
+    )
 
     private var pollJob: Job? = null
     private var isNetflixForeground: Boolean = false
@@ -214,7 +219,8 @@ class NetflixAdShieldService : AccessibilityService() {
 
         stateMachine.updateThresholds(
             endDebounceMs = DEFAULT_END_DEBOUNCE_MS,
-            maxShieldMs = prefs.maxShieldSeconds * 1000L
+            maxShieldMs = prefs.maxShieldSeconds * 1000L,
+            autoPauseOnAdEnd = prefs.autoPauseOnAdEndEnabled
         )
 
         val nodes = collectUiNodes(root)
@@ -252,6 +258,7 @@ class NetflixAdShieldService : AccessibilityService() {
     private fun applyAction(action: ShieldAction) {
         when (action) {
             is ShieldAction.Activate -> {
+                endTransitionRunner.cancelPending()
                 if (prefs.autoMuteEnabled) {
                     volumeController.mute()
                 }
@@ -268,11 +275,14 @@ class NetflixAdShieldService : AccessibilityService() {
                 }
             }
             is ShieldAction.Deactivate -> {
-                overlayManager.hideCover()
-                volumeController.restore()
-                if (action.reason == DeactivateReason.AD_ENDED && prefs.vibrateOnEndEnabled) {
-                    volumeController.vibrateGentle()
-                }
+                endTransitionRunner.runDeactivate(
+                    action = action,
+                    vibrateOnAdEnd = prefs.vibrateOnEndEnabled,
+                    onHideCover = { overlayManager.hideCover() },
+                    onDispatchMediaPause = { volumeController.dispatchMediaPause() },
+                    onRestoreVolume = { volumeController.restore() },
+                    onVibrate = { volumeController.vibrateGentle() }
+                )
             }
             ShieldAction.NoOp -> Unit
         }
@@ -323,7 +333,11 @@ class NetflixAdShieldService : AccessibilityService() {
             overlayManager.hideAll()
         }
         if (::volumeController.isInitialized) {
-            volumeController.restore()
+            endTransitionRunner.cancelAndRestoreImmediately {
+                volumeController.restore()
+            }
+        } else {
+            endTransitionRunner.cancelPending()
         }
     }
 
@@ -332,6 +346,7 @@ class NetflixAdShieldService : AccessibilityService() {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val POLL_INTERVAL_MS = 600L
         private const val DEFAULT_END_DEBOUNCE_MS = 1800L
+        private const val AUTO_PAUSE_UNMUTE_DELAY_MS = 200L
         private const val MAX_NODES_PER_SCAN = 250
 
         @Volatile
