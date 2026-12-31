@@ -29,35 +29,50 @@ jobs:
         with:
           gradle-version: '8.8'
 
+      - name: Decode Fixed Signing Keystore
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/ci-signing.keystore
+
       - name: Run Unit Tests & Build Debug APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
           ./gradlew testDebugUnitTest assembleDebug --stacktrace
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/netflix-ad-shield-v1.2.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/netflix-ad-shield-v1.3.0.apk
+
+      - name: Clean up signing keystore
+        if: always()
+        run: rm -f app/ci-signing.keystore
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: netflix-ad-shield-v1.2.1.apk
-          path: app/build/outputs/apk/debug/netflix-ad-shield-v1.2.1.apk
+          name: netflix-ad-shield-v1.3.0.apk
+          path: app/build/outputs/apk/debug/netflix-ad-shield-v1.3.0.apk
           retention-days: 14
 
       - name: Create GitHub Release with APK
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2.1
-          name: Netflix Ad Shield v1.2.1 (「ログ採取」オーバーレイ残留バグ修正)
+          tag_name: v1.3.0
+          name: Netflix Ad Shield v1.3.0 (広告終了後の自動一時停止＆固定署名対応)
           body: |
-            ## Netflix Ad Shield v1.2.1
+            ## Netflix Ad Shield v1.3.0
 
-            Netflixを閉じてホーム画面に戻ったあとも右上の「ログ採取」フローティングボタンが画面に残り続ける不具合を修正しました。
-
-            ### 修正内容
-            - **`removeViewImmediate()` による即時破棄**: `OverlayCoverManager` のオーバーレイ破棄（カバー／ログ採取ボタン両方）を非同期 `removeView()` から同期 `windowManager.removeViewImmediate()` に変更。
-            - **`onUnbind()` / `onDestroy()` での確実なクリーンアップ**: PayPay両立モード（Watchdog）によりユーザー補助が自動OFFにされた際も、オーバーレイが確実に破棄されるよう `onUnbind()` をオーバーライドし、Watchdog側からの即時クリアも連動。
-            - **ジェスチャーナビでのホーム復帰検知強化**: ポーリング中および他アプリイベント受信時に `findNetflixRootWindow() == null` を確認し、Netflixが画面から消えたら即座にオーバーレイを破棄。
-          files: app/build/outputs/apk/debug/netflix-ad-shield-v1.2.1.apk
+            ### 新機能・改善
+            - **広告終了後の自動一時停止**: 広告非検出が 1800ms 連続してデバウンス確定した `AD_PLAYING -> CONTENT` 遷移時のみ、1回（ワンショット）で `AudioManager.dispatchMediaKeyEvent`（`KEYCODE_MEDIA_PAUSE` の `ACTION_DOWN` / `ACTION_UP`）を送信し、200ms 後にミュート解除＆音量復元します。
+            - **連続広告切れ目ガード**: 広告同士の短い切れ目（1.5秒未満）では一時停止せず、手動で再生再開したあとも再発火しません。
+            - **設定トグル追加**: メイン画面「2. シールド動作設定」に **「広告終了後に自動で一時停止」**（デフォルト ON）を追加。
+            - **固定署名キーストア対応**: GitHub Actions Secrets に固定キーストアを設定しました。
+              - ※ `v1.2.1` 以前は CI で都度生成される Debug 署名だったため、`v1.3.0` の初回導入時のみ1回アンインストールが必要です。
+              - ※ **`v1.3.0` 以降は、アンインストール・権限再付与なしでそのまま上書き更新できます。**
+          files: app/build/outputs/apk/debug/netflix-ad-shield-v1.3.0.apk
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
