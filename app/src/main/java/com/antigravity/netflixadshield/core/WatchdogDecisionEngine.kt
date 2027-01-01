@@ -6,25 +6,52 @@ enum class WatchdogDecision {
 }
 
 /**
- * Pure Kotlin state machine for PayPay-safe dynamic Accessibility toggling.
- * - Enables immediately when Netflix (com.netflix.mediaclient) is foreground.
- * - Disables immediately (zero delay) when any normal non-Netflix app (e.g. PayPay, Home) is foreground.
- * - Grants a single-tick grace period (1.5s) for transient SystemUI (e.g. volume bar) while Netflix was active,
- *   disabling if SystemUI persists on the next consecutive tick.
- * - Retains the last effective state when no new ACTIVITY_RESUMED event occurred during continuous playback.
- * - Immediately disables and resets state on screen off.
+ * Pure Kotlin state machine for PayPay-safe dynamic Accessibility toggling with PiP support.
+ * Priority rules:
+ * 1) Blocked payment/finance/government apps (PayPay, Rakuten Pay, dPay, banks, etc.) ALWAYS
+ *    force DISABLE immediately with zero delay, even if Netflix PiP or playback is active.
+ * 2) When staying on a blocked app (no new resume events), remain DISABLED even with active PiP.
+ * 3) While Netflix is foreground OR a Netflix PiP/playback session is active on a non-blocked
+ *    app or launcher, keep Accessibility ENABLED.
+ * 4) When no Netflix PiP/session is active, keep existing SystemUI single-tick grace and
+ *    immediate DISABLE on other apps or screen off.
  */
 class WatchdogDecisionEngine(
     private val netflixPackage: String = DEFAULT_NETFLIX_PACKAGE,
     private val systemUiPackage: String = DEFAULT_SYSTEM_UI_PACKAGE,
-    private val systemUiGraceTicks: Int = 1
+    private val systemUiGraceTicks: Int = 1,
+    private val blockedPackages: Set<String> = DEFAULT_BLOCKED_PACKAGES
 ) {
     private var lastEffectivePackage: String? = null
     private var isExpectedEnabled: Boolean = false
     private var consecutiveSystemUiTicks: Int = 0
 
-    fun onForegroundPackageSampled(latestResumedPackage: String?): WatchdogDecision {
+    fun isBlockedPackage(packageName: String?): Boolean {
+        return packageName != null && blockedPackages.contains(packageName)
+    }
+
+    fun onForegroundPackageSampled(
+        latestResumedPackage: String?,
+        hasActiveNetflixPipOrSession: Boolean = false
+    ): WatchdogDecision {
+        // Priority 1: Blocked payment/finance apps ALWAYS turn Accessibility OFF immediately
+        if (isBlockedPackage(latestResumedPackage)) {
+            consecutiveSystemUiTicks = 0
+            lastEffectivePackage = latestResumedPackage
+            isExpectedEnabled = false
+            return WatchdogDecision.DISABLE
+        }
+
+        // Priority 2: No new foreground transition in the recent lookback window
         if (latestResumedPackage == null) {
+            if (isBlockedPackage(lastEffectivePackage)) {
+                isExpectedEnabled = false
+                return WatchdogDecision.DISABLE
+            }
+            if (hasActiveNetflixPipOrSession) {
+                isExpectedEnabled = true
+                return WatchdogDecision.ENABLE
+            }
             return if (isExpectedEnabled && lastEffectivePackage == netflixPackage) {
                 WatchdogDecision.ENABLE
             } else {
@@ -33,6 +60,7 @@ class WatchdogDecisionEngine(
             }
         }
 
+        // Priority 3: Netflix itself is foreground
         if (latestResumedPackage == netflixPackage) {
             lastEffectivePackage = netflixPackage
             consecutiveSystemUiTicks = 0
@@ -40,7 +68,17 @@ class WatchdogDecisionEngine(
             return WatchdogDecision.ENABLE
         }
 
+        // Priority 4: SystemUI (volume bar, notification shade, etc.)
         if (latestResumedPackage == systemUiPackage) {
+            if (isBlockedPackage(lastEffectivePackage)) {
+                isExpectedEnabled = false
+                return WatchdogDecision.DISABLE
+            }
+            if (hasActiveNetflixPipOrSession) {
+                consecutiveSystemUiTicks = 0
+                isExpectedEnabled = true
+                return WatchdogDecision.ENABLE
+            }
             if (isExpectedEnabled && consecutiveSystemUiTicks < systemUiGraceTicks) {
                 consecutiveSystemUiTicks++
                 return WatchdogDecision.ENABLE
@@ -51,11 +89,16 @@ class WatchdogDecisionEngine(
             return WatchdogDecision.DISABLE
         }
 
-        // Any other app (PayPay, launcher, settings, browser, etc.) -> immediate OFF with zero delay
+        // Priority 5: Any non-blocked app or launcher
         consecutiveSystemUiTicks = 0
         lastEffectivePackage = latestResumedPackage
-        isExpectedEnabled = false
-        return WatchdogDecision.DISABLE
+        return if (hasActiveNetflixPipOrSession) {
+            isExpectedEnabled = true
+            WatchdogDecision.ENABLE
+        } else {
+            isExpectedEnabled = false
+            WatchdogDecision.DISABLE
+        }
     }
 
     fun onScreenOff(): WatchdogDecision {
@@ -68,5 +111,38 @@ class WatchdogDecisionEngine(
     companion object {
         const val DEFAULT_NETFLIX_PACKAGE = "com.netflix.mediaclient"
         const val DEFAULT_SYSTEM_UI_PACKAGE = "com.android.systemui"
+
+        val DEFAULT_BLOCKED_PACKAGES: Set<String> = setOf(
+            "jp.ne.paypay.android.app",
+            "jp.co.rakuten.pay",
+            "com.nttdocomo.android.dpayment",
+            "jp.auone.wallet",
+            "com.mercariapp.mercari",
+            "jp.co.aeon.android.aeonwallet",
+            "jp.co.aeon.android.aeonpay",
+            "jp.co.family.familymart.famipay",
+            "jp.co.sej.app",
+            "com.google.android.apps.walletnfcrel",
+            "com.felicanetworks.mfm.main",
+            "com.mobilesuica.msb.android",
+            "jp.co.pasmo.android",
+            "jp.co.smbc.direct",
+            "jp.co.smbc.vpass",
+            "jp.co.smbc_card.vpass",
+            "jp.co.bk.mufg.direct.android",
+            "jp.co.mufg.bk.smartotp",
+            "jp.co.mizuhobank.mb",
+            "jp.co.rakuten_bank.rakutenbank",
+            "jp.co.rakuten_card.app",
+            "jp.co.netbk",
+            "jp.co.japannetbank.app",
+            "jp.co.paypaybank.app",
+            "jp.co.yuchobank.passbook",
+            "jp.co.japanpost.bank.passbook",
+            "jp.co.sonybank.wallet",
+            "jp.co.sbisec.kabu",
+            "jp.co.rakuten_sec.ispeed",
+            "jp.go.digital.mynaportal"
+        )
     }
 }

@@ -15,12 +15,16 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.antigravity.netflixadshield.R
+import com.antigravity.netflixadshield.core.NetflixWindowMode
+import com.antigravity.netflixadshield.core.WindowRect
 
 /**
  * Manages:
  * 1) Full-screen pitch-black power-saving ad cover with centered "広告ミュート中" and 1-tap force-dismiss button.
  *    Uses FLAG_NOT_FOCUSABLE so Netflix continues playing the ad underneath without pausing.
- * 2) Optional compact floating "ログ採取" pill at top-right when Diagnostic Mode is enabled.
+ * 2) Pinpoint PiP black-mask overlay matching Netflix PiP window bounds exactly, tracking moves/resizes
+ *    with FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE so underlying apps remain fully interactive.
+ * 3) Optional compact floating "ログ採取" pill at top-right when Diagnostic Mode is enabled (fullscreen only).
  */
 class OverlayCoverManager(context: Context) {
 
@@ -28,6 +32,9 @@ class OverlayCoverManager(context: Context) {
     private val windowManager = context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private var coverView: View? = null
+    private var currentCoverParams: WindowManager.LayoutParams? = null
+    private var currentCoverMode: NetflixWindowMode = NetflixWindowMode.NONE
+    private var lastPipBounds: WindowRect? = null
     private var timerTextView: TextView? = null
     private var signalTextView: TextView? = null
 
@@ -36,12 +43,68 @@ class OverlayCoverManager(context: Context) {
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(themedContext)
 
     fun showCover(signal: String?, onForceDismiss: () -> Unit) {
-        if (!canDrawOverlays()) return
-        if (coverView != null) {
-            updateCoverStatus(0L, signal)
+        showOrUpdateCover(
+            mode = NetflixWindowMode.FULLSCREEN,
+            pipBounds = null,
+            elapsedMs = 0L,
+            signal = signal,
+            onForceDismiss = onForceDismiss
+        )
+    }
+
+    fun showOrUpdateCover(
+        mode: NetflixWindowMode,
+        pipBounds: WindowRect?,
+        elapsedMs: Long,
+        signal: String?,
+        onForceDismiss: () -> Unit
+    ) {
+        if (!canDrawOverlays() || mode == NetflixWindowMode.NONE) return
+        if (mode == NetflixWindowMode.PIP && (pipBounds == null || !pipBounds.isValid())) {
+            // Never fall back to a fullscreen black mask while in PiP mode
             return
         }
 
+        if (coverView != null && currentCoverMode != mode) {
+            hideCover()
+        }
+
+        when (mode) {
+            NetflixWindowMode.FULLSCREEN -> {
+                if (coverView == null) {
+                    addFullscreenCover(signal, onForceDismiss)
+                }
+                updateCoverStatus(elapsedMs, signal)
+            }
+            NetflixWindowMode.PIP -> {
+                val bounds = pipBounds ?: return
+                if (coverView == null) {
+                    addPipCover(bounds, elapsedMs)
+                } else {
+                    updateCoverStatus(elapsedMs, signal)
+                    if (bounds != lastPipBounds) {
+                        val view = coverView
+                        val params = currentCoverParams
+                        if (view != null && params != null) {
+                            params.x = bounds.left
+                            params.y = bounds.top
+                            params.width = bounds.width
+                            params.height = bounds.height
+                            try {
+                                windowManager.updateViewLayout(view, params)
+                                lastPipBounds = bounds
+                            } catch (_: Exception) {
+                                // Best-effort update; next tick retries cleanly
+                            }
+                        }
+                    }
+                }
+            }
+            NetflixWindowMode.NONE -> Unit
+        }
+    }
+
+    private fun addFullscreenCover(signal: String?, onForceDismiss: () -> Unit) {
         val root = LinearLayout(themedContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -118,31 +181,101 @@ class OverlayCoverManager(context: Context) {
         try {
             windowManager.addView(root, params)
             coverView = root
+            currentCoverParams = params
+            currentCoverMode = NetflixWindowMode.FULLSCREEN
+            lastPipBounds = null
             timerTextView = timer
             signalTextView = signalCaption
         } catch (_: Exception) {
-            coverView = null
-            timerTextView = null
+            resetCoverRefs()
+        }
+    }
+
+    private fun addPipCover(bounds: WindowRect, elapsedMs: Long) {
+        val bg = GradientDrawable().apply {
+            setColor(Color.BLACK)
+            cornerRadius = dp(10).toFloat()
+        }
+
+        val root = LinearLayout(themedContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = bg
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+        }
+
+        val title = TextView(themedContext).apply {
+            text = themedContext.getString(R.string.cover_title_muted)
+            setTextColor(Color.parseColor("#9E9E9E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+        }
+
+        val timer = TextView(themedContext).apply {
+            text = formatTimer(elapsedMs)
+            setTextColor(Color.parseColor("#666666"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            gravity = Gravity.CENTER
+        }
+
+        root.addView(title)
+        root.addView(timer)
+
+        val params = WindowManager.LayoutParams(
+            bounds.width,
+            bounds.height,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = bounds.left
+            y = bounds.top
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        try {
+            windowManager.addView(root, params)
+            coverView = root
+            currentCoverParams = params
+            currentCoverMode = NetflixWindowMode.PIP
+            lastPipBounds = bounds
+            timerTextView = timer
             signalTextView = null
+        } catch (_: Exception) {
+            resetCoverRefs()
         }
     }
 
     fun updateCoverStatus(elapsedMs: Long, signal: String?) {
-        val totalSec = (elapsedMs / 1000L).coerceAtLeast(0L)
-        val min = totalSec / 60L
-        val sec = totalSec % 60L
-        timerTextView?.text = String.format("%02d:%02d", min, sec)
+        timerTextView?.text = formatTimer(elapsedMs)
         if (!signal.isNullOrBlank()) {
             signalTextView?.text = formatSignal(signal)
         }
     }
 
     fun hideCover() {
-        val view = coverView ?: return
+        val view = coverView ?: run {
+            resetCoverRefs()
+            return
+        }
+        resetCoverRefs()
+        removeViewSafelyImmediate(view)
+    }
+
+    private fun resetCoverRefs() {
         coverView = null
+        currentCoverParams = null
+        currentCoverMode = NetflixWindowMode.NONE
+        lastPipBounds = null
         timerTextView = null
         signalTextView = null
-        removeViewSafelyImmediate(view)
     }
 
     fun showDiagnosticPill(onCaptureClick: () -> Unit) {
@@ -212,6 +345,11 @@ class OverlayCoverManager(context: Context) {
                 // Best-effort cleanup
             }
         }
+    }
+
+    private fun formatTimer(elapsedMs: Long): String {
+        val totalSec = (elapsedMs / 1000L).coerceAtLeast(0L)
+        return String.format("%02d:%02d", totalSec / 60L, totalSec % 60L)
     }
 
     private fun formatSignal(signal: String?): String {

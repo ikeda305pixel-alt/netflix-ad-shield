@@ -316,4 +316,110 @@ class AdShieldStateMachineTest {
 
         assertEquals(listOf("hideCover", "pause", "delay:200"), events)
     }
+
+    @Test
+    fun holdsAdStateAcrossPipTransitionUsingRemainingCountdownThenAutoPausesOnce() {
+        val sm = AdShieldStateMachine(endDebounceMs = 1800L, maxShieldMs = 90_000L, autoPauseOnAdEnd = true)
+        val countdownHit = AdDetectionResult(
+            isAdDetected = true,
+            reason = MatchReason.RESOURCE_ID,
+            matchedSignal = "2本中1本目の広告を再生中です。残り23秒です"
+        )
+
+        // Fullscreen ad detected at t=1000 (estimated end = 24_000)
+        assertTrue(sm.onScan(nowMs = 1000L, isNetflixForeground = true, detection = countdownHit) is ShieldAction.Activate)
+        assertEquals(ShieldPhase.AD_PLAYING, sm.currentPhase())
+
+        // Transitions to PiP where Netflix hides ad badge nodes -> must KEEP shield active
+        val pipHold1 = sm.onScan(nowMs = 5_000L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(pipHold1 is ShieldAction.Keep)
+        assertTrue((pipHold1 as ShieldAction.Keep).signal?.contains("残り約19秒") == true)
+
+        val pipHold2 = sm.onScan(nowMs = 23_999L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(pipHold2 is ShieldAction.Keep)
+
+        // Countdown expires at t=24_000 (last held tick was t=23_999); debounce runs until +1800ms (t=25_799)
+        assertTrue(sm.onScan(nowMs = 24_000L, isNetflixForeground = true, detection = noAd, isPipMode = true) is ShieldAction.Keep)
+        assertTrue(sm.onScan(nowMs = 25_798L, isNetflixForeground = true, detection = noAd, isPipMode = true) is ShieldAction.Keep)
+
+        // At t=25_799 (1800ms since last hold tick) -> AD_ENDED with one-shot auto-pause
+        val end = sm.onScan(nowMs = 25_799L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(end is ShieldAction.Deactivate)
+        end as ShieldAction.Deactivate
+        assertEquals(DeactivateReason.AD_ENDED, end.reason)
+        assertTrue(end.shouldAutoPause)
+        assertEquals(ShieldPhase.CONTENT, sm.currentPhase())
+
+        // Follow-up scans never re-fire
+        assertTrue(sm.onScan(nowMs = 30_000L, isNetflixForeground = true, detection = noAd, isPipMode = true) is ShieldAction.NoOp)
+    }
+
+    @Test
+    fun releasesPipCountdownHoldEarlyWhenMediaSessionSignalsContentResumed() {
+        val sm = AdShieldStateMachine(endDebounceMs = 1800L, maxShieldMs = 90_000L, autoPauseOnAdEnd = true)
+        val countdownHit = AdDetectionResult(
+            isAdDetected = true,
+            reason = MatchReason.RESOURCE_ID,
+            matchedSignal = "2本中1本目の広告を再生中です。残り23秒です"
+        )
+
+        sm.onScan(nowMs = 1000L, isNetflixForeground = true, detection = countdownHit)
+
+        // At t=2000 (only 1000ms since last ad detection), MediaSession content resume clears hold
+        // but still waits out the 1800ms debounce before ending.
+        val holding = sm.onScan(
+            nowMs = 2_000L,
+            isNetflixForeground = true,
+            detection = noAd,
+            isPipMode = true,
+            mediaIndicatesContentResumed = true
+        )
+        assertTrue(holding is ShieldAction.Keep)
+
+        // At t=5000 (4000ms since last ad detection >= 1800ms), transitions cleanly to CONTENT
+        val ended = sm.onScan(
+            nowMs = 5_000L,
+            isNetflixForeground = true,
+            detection = noAd,
+            isPipMode = true,
+            mediaIndicatesContentResumed = true
+        )
+        assertTrue(ended is ShieldAction.Deactivate)
+        assertEquals(DeactivateReason.AD_ENDED, (ended as ShieldAction.Deactivate).reason)
+        assertTrue(ended.shouldAutoPause)
+        assertEquals(ShieldPhase.CONTENT, sm.currentPhase())
+
+        // One-shot guarantee
+        assertTrue(
+            sm.onScan(
+                nowMs = 8_000L,
+                isNetflixForeground = true,
+                detection = noAd,
+                isPipMode = true,
+                mediaIndicatesContentResumed = true
+            ) is ShieldAction.NoOp
+        )
+    }
+
+    @Test
+    fun deactivatesImmediatelyWithoutPauseWhenLeavingPipOrScreenOff() {
+        val sm = AdShieldStateMachine(endDebounceMs = 1800L, autoPauseOnAdEnd = true)
+        val countdownHit = AdDetectionResult(
+            isAdDetected = true,
+            reason = MatchReason.RESOURCE_ID,
+            matchedSignal = "2本中1本目の広告を再生中です。残り20秒です"
+        )
+
+        sm.onScan(nowMs = 1000L, isNetflixForeground = true, detection = countdownHit, isPipMode = true)
+        val left = sm.onScan(nowMs = 2000L, isNetflixForeground = false, detection = noAd, isPipMode = false)
+        assertTrue(left is ShieldAction.Deactivate)
+        assertEquals(DeactivateReason.APP_LEFT, (left as ShieldAction.Deactivate).reason)
+        assertFalse(left.shouldAutoPause)
+
+        sm.onScan(nowMs = 5000L, isNetflixForeground = true, detection = countdownHit, isPipMode = true)
+        val screenOff = sm.onScreenOff()
+        assertTrue(screenOff is ShieldAction.Deactivate)
+        assertEquals(DeactivateReason.SCREEN_OFF, (screenOff as ShieldAction.Deactivate).reason)
+        assertFalse(screenOff.shouldAutoPause)
+    }
 }

@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.antigravity.netflixadshield.MainActivity
 import com.antigravity.netflixadshield.R
+import com.antigravity.netflixadshield.core.MediaSessionAdSignalEvaluator
 import com.antigravity.netflixadshield.core.WatchdogDecision
 import com.antigravity.netflixadshield.core.WatchdogDecisionEngine
 import kotlinx.coroutines.CoroutineScope
@@ -44,8 +45,8 @@ data class WatchdogUiState(
 
 /**
  * Lightweight ForegroundService that monitors foreground app changes via UsageStatsManager
- * (1.5s interval) and dynamically enables NetflixAdShieldService ONLY while Netflix is active,
- * disabling it immediately upon leaving Netflix (so PayPay and banking apps never block).
+ * (1.5s interval) and dynamically enables NetflixAdShieldService while Netflix is foreground
+ * OR in PiP on non-blocked apps, disabling it immediately on payment/finance apps (PayPay etc.).
  */
 class NetflixWatchdogService : Service() {
 
@@ -54,6 +55,7 @@ class NetflixWatchdogService : Service() {
     private lateinit var notificationManager: NotificationManager
 
     private val decisionEngine = WatchdogDecisionEngine()
+    private val mediaSignalEvaluator = MediaSessionAdSignalEvaluator()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var pollJob: Job? = null
@@ -173,12 +175,28 @@ class NetflixWatchdogService : Service() {
         }
         hasSeededInitialSample = true
 
-        val decision = decisionEngine.onForegroundPackageSampled(latestPkg)
-        val enable = (decision == WatchdogDecision.ENABLE)
-        val statusText = if (enable) {
-            "Netflix検知中（ユーザー補助ON）"
+        val liveWindow = NetflixAdShieldService.hasActiveNetflixWindow
+        val activeMediaSession = if (!liveWindow) {
+            withContext(Dispatchers.IO) {
+                mediaSignalEvaluator.evaluate(
+                    NetflixMediaSessionMonitor.queryNetflixMediaSnapshot(this@NetflixWatchdogService)
+                ).hasActiveNetflixPlayback
+            }
         } else {
-            "監視中（ユーザー補助OFF・PayPay安全）"
+            false
+        }
+        val hasPipOrSession = liveWindow || activeMediaSession
+
+        val decision = decisionEngine.onForegroundPackageSampled(
+            latestResumedPackage = latestPkg,
+            hasActiveNetflixPipOrSession = hasPipOrSession
+        )
+        val enable = (decision == WatchdogDecision.ENABLE)
+        val statusText = when {
+            decisionEngine.isBlockedPackage(latestPkg) -> "決済アプリ保護中（ユーザー補助OFF・安全）"
+            enable && NetflixAdShieldService.isInPipMode -> "Netflix PiP 監視中（ユーザー補助ON）"
+            enable -> "Netflix検知中（ユーザー補助ON）"
+            else -> "監視中（ユーザー補助OFF・PayPay安全）"
         }
         applyToggle(enable = enable, detectedPkg = latestPkg, statusLabel = statusText)
     }

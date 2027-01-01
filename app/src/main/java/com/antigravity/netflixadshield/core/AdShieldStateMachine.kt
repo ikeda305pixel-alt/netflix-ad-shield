@@ -41,6 +41,7 @@ class AdShieldStateMachine(
     private var lastDetectedAtMs: Long = 0L
     private var lastSignal: String? = null
     private var cooldownUntilMs: Long = 0L
+    private var estimatedAdEndAtMs: Long = 0L
 
     fun updateThresholds(
         endDebounceMs: Long,
@@ -63,7 +64,9 @@ class AdShieldStateMachine(
     fun onScan(
         nowMs: Long,
         isNetflixForeground: Boolean,
-        detection: AdDetectionResult
+        detection: AdDetectionResult,
+        isPipMode: Boolean = false,
+        mediaIndicatesContentResumed: Boolean = false
     ): ShieldAction {
         if (!isNetflixForeground) {
             return if (active) {
@@ -87,7 +90,20 @@ class AdShieldStateMachine(
                 if (detection.matchedSignal != null) {
                     lastSignal = detection.matchedSignal
                 }
+                AdCountdownParser.parseRemainingMs(detection.matchedSignal)?.let { remainingMs ->
+                    estimatedAdEndAtMs = nowMs + remainingMs
+                }
                 return ShieldAction.Keep(elapsed, lastSignal)
+            }
+
+            if (mediaIndicatesContentResumed) {
+                estimatedAdEndAtMs = 0L
+            } else if (isPipMode && estimatedAdEndAtMs > nowMs) {
+                // During PiP, Netflix may hide Accessibility ad badge nodes while the ad continues.
+                // Hold the mute/mask until the last known remaining countdown elapses.
+                lastDetectedAtMs = nowMs
+                val remainingSec = ((estimatedAdEndAtMs - nowMs + 999L) / 1000L).coerceAtLeast(1L)
+                return ShieldAction.Keep(elapsed, "PiP広告ミュート中 (残り約${remainingSec}秒)")
             }
 
             val missingForMs = (nowMs - lastDetectedAtMs).coerceAtLeast(0L)
@@ -112,6 +128,9 @@ class AdShieldStateMachine(
             startedAtMs = nowMs
             lastDetectedAtMs = nowMs
             lastSignal = detection.matchedSignal
+            estimatedAdEndAtMs = AdCountdownParser.parseRemainingMs(detection.matchedSignal)
+                ?.let { remainingMs -> nowMs + remainingMs }
+                ?: 0L
             return ShieldAction.Activate(lastSignal)
         }
 
@@ -151,5 +170,6 @@ class AdShieldStateMachine(
         startedAtMs = 0L
         lastDetectedAtMs = 0L
         lastSignal = null
+        estimatedAdEndAtMs = 0L
     }
 }

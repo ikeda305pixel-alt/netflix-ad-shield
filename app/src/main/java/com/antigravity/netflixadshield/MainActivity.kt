@@ -20,6 +20,7 @@ import com.antigravity.netflixadshield.data.ShieldPreferences
 import com.antigravity.netflixadshield.databinding.ActivityMainBinding
 import com.antigravity.netflixadshield.service.AccessibilityToggleHelper
 import com.antigravity.netflixadshield.service.AccessibilityToggleResult
+import com.antigravity.netflixadshield.service.NetflixMediaSessionMonitor
 import com.antigravity.netflixadshield.service.NetflixWatchdogService
 import com.antigravity.netflixadshield.service.OverlayCoverManager
 import com.antigravity.netflixadshield.service.VolumeController
@@ -158,6 +159,10 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnGrantAccessibility.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        binding.btnGrantNotificationListener.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
 
         binding.switchMaster.setOnCheckedChangeListener { _, isChecked ->
@@ -413,6 +418,15 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(
                 this,
                 if (a11yEnabled) R.color.status_ok else R.color.text_secondary
+            )
+        )
+
+        val notifListenerEnabled = NetflixMediaSessionMonitor.isNotificationListenerEnabled(this)
+        binding.txtNotificationListenerStatus.text = if (notifListenerEnabled) "許可済み（PiP補助検知ON）" else "未許可（任意）"
+        binding.txtNotificationListenerStatus.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (notifListenerEnabled) R.color.status_ok else R.color.text_secondary
             )
         )
     }

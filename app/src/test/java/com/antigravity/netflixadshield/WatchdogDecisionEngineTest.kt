@@ -72,4 +72,78 @@ class WatchdogDecisionEngineTest {
         // After screen-on with no new event yet, stays DISABLED until Netflix actually resumes
         assertEquals(WatchdogDecision.DISABLE, engine.onForegroundPackageSampled(null))
     }
+
+    @Test
+    fun keepsEnabledOnHomeAndChromeWhileNetflixPipIsActive() {
+        val engine = WatchdogDecisionEngine()
+        val chrome = "com.android.chrome"
+
+        assertEquals(WatchdogDecision.ENABLE, engine.onForegroundPackageSampled(netflix))
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = true)
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(chrome, hasActiveNetflixPipOrSession = true)
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(null, hasActiveNetflixPipOrSession = true)
+        )
+    }
+
+    @Test
+    fun disablesImmediatelyOnPayPayAndBanksEvenWhenPipIsActive() {
+        val engine = WatchdogDecisionEngine()
+        val blockedApps = listOf(
+            paypay,
+            "jp.co.rakuten.pay",
+            "com.nttdocomo.android.dpayment",
+            "jp.co.smbc.direct",
+            "jp.co.bk.mufg.direct.android"
+        )
+
+        for (blocked in blockedApps) {
+            assertEquals(WatchdogDecision.ENABLE, engine.onForegroundPackageSampled(netflix))
+            assertEquals(
+                "Must disable immediately for $blocked even with active PiP",
+                WatchdogDecision.DISABLE,
+                engine.onForegroundPackageSampled(blocked, hasActiveNetflixPipOrSession = true)
+            )
+            // Staying inside blocked app (no new resume event) must stay DISABLED
+            assertEquals(
+                "Must stay disabled while remaining inside $blocked",
+                WatchdogDecision.DISABLE,
+                engine.onForegroundPackageSampled(null, hasActiveNetflixPipOrSession = true)
+            )
+            // SystemUI briefly over blocked app must also stay DISABLED
+            assertEquals(
+                WatchdogDecision.DISABLE,
+                engine.onForegroundPackageSampled(systemUi, hasActiveNetflixPipOrSession = true)
+            )
+        }
+    }
+
+    @Test
+    fun reEnablesAfterLeavingPayPayAndDisablesWhenPipCloses() {
+        val engine = WatchdogDecisionEngine()
+        val chrome = "com.android.chrome"
+
+        assertEquals(WatchdogDecision.ENABLE, engine.onForegroundPackageSampled(netflix))
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(paypay, hasActiveNetflixPipOrSession = true)
+        )
+        // User leaves PayPay back to Chrome while PiP is still playing -> re-enable
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(chrome, hasActiveNetflixPipOrSession = true)
+        )
+        // PiP closes -> immediate disable
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(null, hasActiveNetflixPipOrSession = false)
+        )
+    }
 }
