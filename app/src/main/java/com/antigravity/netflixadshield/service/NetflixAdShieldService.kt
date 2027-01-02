@@ -244,10 +244,8 @@ class NetflixAdShieldService : AccessibilityService() {
         if (pollJob?.isActive == true) return
         pollJob = serviceScope.launch {
             while (isActive && isNetflixForeground) {
-                val intervalMs = if (
-                    stateMachine.isActive() && currentWindowState.mode == NetflixWindowMode.PIP
-                ) {
-                    PIP_ACTIVE_POLL_INTERVAL_MS
+                val intervalMs = if (stateMachine.isActive()) {
+                    ACTIVE_AD_POLL_INTERVAL_MS
                 } else {
                     POLL_INTERVAL_MS
                 }
@@ -329,8 +327,13 @@ class NetflixAdShieldService : AccessibilityService() {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                val bounds = wm.maximumWindowMetrics.bounds
-                bounds.width() to bounds.height()
+                val current = wm.currentWindowMetrics.bounds
+                if (current.width() > 0 && current.height() > 0) {
+                    current.width() to current.height()
+                } else {
+                    val maxBounds = wm.maximumWindowMetrics.bounds
+                    maxBounds.width() to maxBounds.height()
+                }
             } else {
                 val dm = resources.displayMetrics
                 dm.widthPixels to dm.heightPixels
@@ -407,6 +410,13 @@ class NetflixAdShieldService : AccessibilityService() {
             }
         }
 
+        val (effW, effH) = PipWindowClassifier.resolveEffectiveScreenDimensions(
+            candidates = allCandidates,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            selfPackage = applicationContext.packageName
+        )
+
         val state = PipWindowClassifier.classify(
             candidates = allCandidates,
             screenWidth = screenW,
@@ -422,7 +432,7 @@ class NetflixAdShieldService : AccessibilityService() {
             // Prefer a root whose clamped bounds match the selected window (Netflix package first)
             for (i in allCandidates.indices) {
                 val c = allCandidates[i]
-                if (c.packageName == NETFLIX_PACKAGE && c.bounds.clampTo(screenW, screenH) == targetBounds) {
+                if (c.packageName == NETFLIX_PACKAGE && c.bounds.clampTo(effW, effH) == targetBounds) {
                     matchedRoot = rootsByCandidate[i]
                     if (matchedRoot != null) break
                 }
@@ -432,7 +442,7 @@ class NetflixAdShieldService : AccessibilityService() {
                     val c = allCandidates[i]
                     if (c.packageName != applicationContext.packageName &&
                         c.windowType != PipWindowClassifier.TYPE_ACCESSIBILITY_OVERLAY_COMPAT &&
-                        c.bounds.clampTo(screenW, screenH) == targetBounds
+                        c.bounds.clampTo(effW, effH) == targetBounds
                     ) {
                         matchedRoot = rootsByCandidate[i]
                         if (matchedRoot != null) break
@@ -477,6 +487,12 @@ class NetflixAdShieldService : AccessibilityService() {
             return
         }
         if (windowState.mode == NetflixWindowMode.FULLSCREEN && root == null) {
+            // During landscape->portrait rotation or fullscreen->PiP shrink, the player window
+            // may momentarily appear as null/ビデオプレーヤー with root==null. Hold fullscreen cover
+            // and wait for the next 200ms tick instead of prematurely running the 1800ms debounce.
+            if (stateMachine.isActive()) {
+                return
+            }
             if (isNetflixForeground && !handleMissingWindowDuringActiveAd(nowMs)) {
                 onNetflixLeft()
             }
@@ -670,7 +686,7 @@ class NetflixAdShieldService : AccessibilityService() {
         const val NETFLIX_PACKAGE = "com.netflix.mediaclient"
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val POLL_INTERVAL_MS = 600L
-        private const val PIP_ACTIVE_POLL_INTERVAL_MS = 250L
+        private const val ACTIVE_AD_POLL_INTERVAL_MS = 200L
         private const val PIP_MISSING_WINDOW_GRACE_MS = 1_500L
         private const val PIP_BOUNDS_NULL_GRACE_MS = 500L
         private const val DEFAULT_END_DEBOUNCE_MS = 1800L

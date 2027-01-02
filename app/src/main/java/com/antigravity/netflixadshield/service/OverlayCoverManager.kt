@@ -113,8 +113,18 @@ class OverlayCoverManager(
                             params.width = bounds.width
                             params.height = bounds.height
                             try {
+                                val prev = lastPipBounds
                                 activeWindowManager.updateViewLayout(view, params)
                                 lastPipBounds = bounds
+                                if (prev != null &&
+                                    (kotlin.math.abs(prev.width - bounds.width) >= 80 ||
+                                        kotlin.math.abs(prev.height - bounds.height) >= 80)
+                                ) {
+                                    ShieldEventLog.record(
+                                        "PIP_MASK_SHOWN",
+                                        "${bounds.left},${bounds.top},${bounds.width},${bounds.height}"
+                                    )
+                                }
                             } catch (_: Exception) {
                                 // Best-effort update; next tick retries cleanly
                             }

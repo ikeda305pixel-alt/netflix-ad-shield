@@ -44,6 +44,7 @@ class AdShieldStateMachine(
     private var cooldownUntilMs: Long = 0L
     private var estimatedAdEndAtMs: Long = 0L
     private var pipFallbackArmed: Boolean = false
+    private var loggedMediaResumedIgnoredInPip: Boolean = false
 
     var lastEventNote: String? = null
         private set
@@ -94,6 +95,7 @@ class AdShieldStateMachine(
 
             if (detection.isAdDetected) {
                 lastDetectedAtMs = nowMs
+                loggedMediaResumedIgnoredInPip = false
                 if (detection.matchedSignal != null) {
                     lastSignal = detection.matchedSignal
                 }
@@ -104,30 +106,31 @@ class AdShieldStateMachine(
                 return ShieldAction.Keep(elapsed, lastSignal)
             }
 
-            if (mediaIndicatesContentResumed) {
-                if (estimatedAdEndAtMs > 0L || pipFallbackArmed) {
-                    lastEventNote = "MEDIA_RESUMED"
-                }
-                estimatedAdEndAtMs = 0L
-                pipFallbackArmed = false
-            } else if (isPipMode) {
-                // During PiP, Netflix may hide Accessibility ad badge nodes while the ad continues.
-                // If no countdown was parsed in fullscreen, arm a bounded fallback hold (default 30s).
+            if (isPipMode) {
+                // During PiP, Netflix may report stale content MediaSession metadata (seekable / long duration)
+                // and hide Accessibility ad badge nodes. Ignore mediaIndicatesContentResumed until the countdown
+                // or 30s fallback hold expires.
                 if (estimatedAdEndAtMs == 0L && !pipFallbackArmed && pipNoCountdownFallbackMs > 0L) {
                     estimatedAdEndAtMs = nowMs + pipNoCountdownFallbackMs
                     pipFallbackArmed = true
                     lastEventNote = "COUNTDOWN_NONE_FALLBACK_${pipNoCountdownFallbackMs / 1000L}S"
                 }
                 if (estimatedAdEndAtMs > nowMs) {
+                    if (mediaIndicatesContentResumed && !loggedMediaResumedIgnoredInPip && lastEventNote == null) {
+                        loggedMediaResumedIgnoredInPip = true
+                        lastEventNote = "MEDIA_RESUMED_IGNORED_IN_PIP"
+                    }
                     lastDetectedAtMs = nowMs
                     val remainingSec = ((estimatedAdEndAtMs - nowMs + 999L) / 1000L).coerceAtLeast(1L)
                     return ShieldAction.Keep(elapsed, "PiP広告ミュート中 (残り約${remainingSec}秒)")
                 }
+            } else {
+                loggedMediaResumedIgnoredInPip = false
             }
 
             val missingForMs = (nowMs - lastDetectedAtMs).coerceAtLeast(0L)
             return if (missingForMs >= endDebounceMs) {
-                if (isPipMode && !mediaIndicatesContentResumed && lastEventNote == null && estimatedAdEndAtMs == 0L) {
+                if (isPipMode && lastEventNote == null && estimatedAdEndAtMs == 0L) {
                     lastEventNote = "COUNTDOWN_NONE_DEBOUNCE_END"
                 }
                 resetActive()
@@ -154,6 +157,7 @@ class AdShieldStateMachine(
                 ?.let { remainingMs -> nowMs + remainingMs }
                 ?: 0L
             pipFallbackArmed = false
+            loggedMediaResumedIgnoredInPip = false
             return ShieldAction.Activate(lastSignal)
         }
 
@@ -195,5 +199,6 @@ class AdShieldStateMachine(
         lastSignal = null
         estimatedAdEndAtMs = 0L
         pipFallbackArmed = false
+        loggedMediaResumedIgnoredInPip = false
     }
 }

@@ -47,10 +47,11 @@ data class NetflixWindowState(
  *
  * Detection tiers (after excluding self overlay, IME, and invalid bounds):
  * 1) Direct package match (com.netflix.mediaclient)
+ * 1.5) packageName == null with Netflix video player title ("ビデオプレーヤー" / "Video player" / "Netflix")
  * 2) Any window with isInPictureInPictureMode == true
  * 3) Small window (< 72% screen area) whose title matches Japanese/English PiP labels or "Netflix"
  * 4) When allowFloatingFallback == true (immediately after active ad leaves fullscreen),
- *    a floating small rectangle (area 5%..55%, width & height >= 150px), preferring application type.
+ *    a floating small rectangle (area 5%..55%, width & height >= 150px, raw ratio < 72%).
  */
 object PipWindowClassifier {
 
@@ -64,10 +65,53 @@ object PipWindowClassifier {
     private const val FLOATING_MIN_EDGE_PX = 150
     private const val FLOATING_MIN_AREA_RATIO = 0.05
     private const val FLOATING_MAX_AREA_RATIO = 0.55
+    private const val ROTATION_ORIENTATION_TOLERANCE_PX = 100
 
     private val PIP_TITLE_REGEX = Regex(
         """(?i)(?:ピクチャー\s*イン\s*ピクチャー|picture[\s-]in[\s-]picture|\bpip\b)"""
     )
+
+    fun resolveEffectiveScreenDimensions(
+        candidates: List<AccessibilityWindowCandidate>,
+        screenWidth: Int,
+        screenHeight: Int,
+        selfPackage: String = DEFAULT_SELF_PACKAGE
+    ): Pair<Int, Int> {
+        if (screenWidth <= 0 || screenHeight <= 0 || screenWidth == screenHeight) {
+            return screenWidth to screenHeight
+        }
+        val nonExcluded = candidates.filter { candidate ->
+            candidate.packageName != selfPackage &&
+                candidate.windowType != TYPE_ACCESSIBILITY_OVERLAY_COMPAT &&
+                candidate.windowType != TYPE_INPUT_METHOD_COMPAT &&
+                candidate.bounds.isValid()
+        }
+        if (nonExcluded.isEmpty()) return screenWidth to screenHeight
+
+        val maxRight = nonExcluded.maxOf { it.bounds.right }
+        val maxBottom = nonExcluded.maxOf { it.bounds.bottom }
+        val tolerance = ROTATION_ORIENTATION_TOLERANCE_PX
+
+        // Portrait reported (e.g. 1080x2400) while windows still lie in landscape coordinates (e.g. 2400x1080)
+        if (screenWidth < screenHeight &&
+            maxRight > screenWidth + tolerance &&
+            maxRight <= screenHeight + tolerance &&
+            maxBottom <= screenWidth + tolerance
+        ) {
+            return screenHeight to screenWidth
+        }
+
+        // Landscape reported (e.g. 2400x1080) while windows still lie in portrait coordinates (e.g. 1080x2400)
+        if (screenWidth > screenHeight &&
+            maxBottom > screenHeight + tolerance &&
+            maxBottom <= screenWidth + tolerance &&
+            maxRight <= screenHeight + tolerance
+        ) {
+            return screenHeight to screenWidth
+        }
+
+        return screenWidth to screenHeight
+    }
 
     fun classify(
         candidates: List<AccessibilityWindowCandidate>,
@@ -77,8 +121,14 @@ object PipWindowClassifier {
         allowFloatingFallback: Boolean = false,
         selfPackage: String = DEFAULT_SELF_PACKAGE
     ): NetflixWindowState {
-        val screenArea = if (screenWidth > 0 && screenHeight > 0) {
-            screenWidth.toLong() * screenHeight.toLong()
+        val (effW, effH) = resolveEffectiveScreenDimensions(
+            candidates = candidates,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            selfPackage = selfPackage
+        )
+        val screenArea = if (effW > 0 && effH > 0) {
+            effW.toLong() * effH.toLong()
         } else {
             0L
         }
@@ -87,7 +137,7 @@ object PipWindowClassifier {
             if (candidate.packageName == selfPackage) return@mapNotNull null
             if (candidate.windowType == TYPE_ACCESSIBILITY_OVERLAY_COMPAT) return@mapNotNull null
             if (candidate.windowType == TYPE_INPUT_METHOD_COMPAT) return@mapNotNull null
-            val clamped = candidate.bounds.clampTo(screenWidth, screenHeight)
+            val clamped = candidate.bounds.clampTo(effW, effH)
             if (!clamped.isValid()) return@mapNotNull null
             candidate to clamped
         }
@@ -96,19 +146,35 @@ object PipWindowClassifier {
             return NetflixWindowState(NetflixWindowMode.NONE, null)
         }
 
+        fun classifyMatchMode(chosen: AccessibilityWindowCandidate, clampedBounds: WindowRect): NetflixWindowMode {
+            if (chosen.isInPipMode) return NetflixWindowMode.PIP
+            if (screenArea <= 0L) return NetflixWindowMode.FULLSCREEN
+            val clampedRatio = clampedBounds.area.toDouble() / screenArea.toDouble()
+            val rawRatio = chosen.bounds.area.toDouble() / screenArea.toDouble()
+            // Never treat a fullscreen frame (>= 72% raw or clamped) as PIP during rotation animations
+            return if (clampedRatio < PIP_AREA_RATIO_THRESHOLD && rawRatio < PIP_AREA_RATIO_THRESHOLD) {
+                NetflixWindowMode.PIP
+            } else {
+                NetflixWindowMode.FULLSCREEN
+            }
+        }
+
         // Tier 1: Direct Netflix package match
         val directNetflix = filtered.filter { it.first.packageName == netflixPackage }
         if (directNetflix.isNotEmpty()) {
             val (chosen, clampedBounds) = directNetflix.firstOrNull { it.first.isInPipMode }
                 ?: directNetflix.maxBy { it.second.area }
-            val isSmallWindow = screenArea > 0L &&
-                (clampedBounds.area.toDouble() / screenArea.toDouble()) < PIP_AREA_RATIO_THRESHOLD
-            val mode = if (chosen.isInPipMode || isSmallWindow) {
-                NetflixWindowMode.PIP
-            } else {
-                NetflixWindowMode.FULLSCREEN
-            }
-            return NetflixWindowState(mode, clampedBounds)
+            return NetflixWindowState(classifyMatchMode(chosen, clampedBounds), clampedBounds)
+        }
+
+        // Tier 1.5: Pixel 7a exposes Netflix player windows with packageName == null and title "ビデオプレーヤー" / "Video player"
+        val nullPkgPlayer = filtered.filter { (candidate, _) ->
+            candidate.packageName == null && isNetflixPlayerTitle(candidate.title)
+        }
+        if (nullPkgPlayer.isNotEmpty()) {
+            val (chosen, clampedBounds) = nullPkgPlayer.firstOrNull { it.first.isInPipMode }
+                ?: nullPkgPlayer.maxBy { it.second.area }
+            return NetflixWindowState(classifyMatchMode(chosen, clampedBounds), clampedBounds)
         }
 
         // Tier 2: Explicit isInPictureInPictureMode flag regardless of package/title
@@ -121,8 +187,12 @@ object PipWindowClassifier {
 
         // Tier 3: Title matches Japanese/English PiP label or "Netflix" (small window only)
         val titledPip = filtered.filter { (candidate, clamped) ->
-            val ratio = if (screenArea > 0L) clamped.area.toDouble() / screenArea.toDouble() else 0.0
-            ratio < PIP_AREA_RATIO_THRESHOLD && titleMatchesNetflixOrPip(candidate.title)
+            if (screenArea <= 0L) return@filter false
+            val clampedRatio = clamped.area.toDouble() / screenArea.toDouble()
+            val rawRatio = candidate.bounds.area.toDouble() / screenArea.toDouble()
+            clampedRatio < PIP_AREA_RATIO_THRESHOLD &&
+                rawRatio < PIP_AREA_RATIO_THRESHOLD &&
+                titleMatchesNetflixOrPip(candidate.title)
         }
         if (titledPip.isNotEmpty()) {
             val chosen = titledPip.maxBy { it.second.area }
@@ -131,11 +201,13 @@ object PipWindowClassifier {
 
         // Tier 4: Floating small rectangle fallback immediately after active fullscreen ad
         if (allowFloatingFallback && screenArea > 0L) {
-            val floating = filtered.filter { (_, clamped) ->
-                val ratio = clamped.area.toDouble() / screenArea.toDouble()
+            val floating = filtered.filter { (candidate, clamped) ->
+                val clampedRatio = clamped.area.toDouble() / screenArea.toDouble()
+                val rawRatio = candidate.bounds.area.toDouble() / screenArea.toDouble()
                 clamped.width >= FLOATING_MIN_EDGE_PX &&
                     clamped.height >= FLOATING_MIN_EDGE_PX &&
-                    ratio in FLOATING_MIN_AREA_RATIO..FLOATING_MAX_AREA_RATIO
+                    clampedRatio in FLOATING_MIN_AREA_RATIO..FLOATING_MAX_AREA_RATIO &&
+                    rawRatio < PIP_AREA_RATIO_THRESHOLD
             }
             if (floating.isNotEmpty()) {
                 val appTyped = floating.filter { it.first.windowType == TYPE_APPLICATION_COMPAT }
@@ -145,6 +217,14 @@ object PipWindowClassifier {
         }
 
         return NetflixWindowState(NetflixWindowMode.NONE, null)
+    }
+
+    fun isNetflixPlayerTitle(title: String?): Boolean {
+        if (title.isNullOrBlank()) return false
+        return title.contains("ビデオプレーヤー") ||
+            title.contains("ビデオ プレーヤー") ||
+            title.contains("video player", ignoreCase = true) ||
+            title.contains("netflix", ignoreCase = true)
     }
 
     fun titleMatchesNetflixOrPip(title: String?): Boolean {

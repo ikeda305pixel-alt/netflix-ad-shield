@@ -393,4 +393,130 @@ class PipSupportTest {
         assertTrue(summary.contains("null/ピクチャー イン ピクチャー/t3/p1[500,1500-1040,1820]"))
         assertTrue(summary.length <= 120)
     }
+
+    @Test
+    fun detectsNullPackageVideoPlayerTitleAsFullscreenOrPip() {
+        val pipRect = WindowRect(520, 1500, 1040, 1800)
+        val jpPip = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = "com.google.android.apps.nexuslauncher",
+                    isInPipMode = false,
+                    bounds = WindowRect(0, 0, 1080, 2400),
+                    title = "ホーム"
+                ),
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = false,
+                    bounds = pipRect,
+                    title = "ビデオプレーヤー"
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.PIP, jpPip.mode)
+        assertEquals(pipRect, jpPip.bounds)
+
+        val enPip = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = false,
+                    bounds = pipRect,
+                    title = "Video player"
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.PIP, enPip.mode)
+        assertEquals(pipRect, enPip.bounds)
+
+        val fullscreen = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = false,
+                    bounds = WindowRect(11, 4, 2391, 1075),
+                    title = "ビデオプレーヤー"
+                )
+            ),
+            screenWidth = 2400,
+            screenHeight = 1080
+        )
+        assertEquals(NetflixWindowMode.FULLSCREEN, fullscreen.mode)
+        assertEquals(WindowRect(11, 4, 2391, 1075), fullscreen.bounds)
+    }
+
+    @Test
+    fun preventsMisclampingLandscapeFullscreenWindowsDuringLandscapeToPortraitRotation() {
+        // Exact real-device Pixel 7a log from v1.4.2 when rotating 2400x1080 -> 1080x2400:
+        val rotatingCandidates = listOf(
+            AccessibilityWindowCandidate(
+                packageName = PipWindowClassifier.DEFAULT_SELF_PACKAGE,
+                isInPipMode = false,
+                bounds = WindowRect(0, 0, 2400, 1080),
+                title = null,
+                windowType = PipWindowClassifier.TYPE_ACCESSIBILITY_OVERLAY_COMPAT
+            ),
+            AccessibilityWindowCandidate(
+                packageName = "com.android.systemui",
+                isInPipMode = false,
+                bounds = WindowRect(0, 0, 2400, 74),
+                title = null,
+                windowType = PipWindowClassifier.TYPE_SYSTEM_COMPAT
+            ),
+            AccessibilityWindowCandidate(
+                packageName = null,
+                isInPipMode = false,
+                bounds = WindowRect(11, 4, 2391, 1075),
+                title = "ビデオプレーヤー",
+                windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+            ),
+            AccessibilityWindowCandidate(
+                packageName = "com.google.android.apps.nexuslauncher",
+                isInPipMode = false,
+                bounds = WindowRect(0, 0, 2400, 1080),
+                title = "ホーム",
+                windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+            )
+        )
+
+        // Must NOT misclamp to PIP(0,0,1080,1080)
+        val duringRotation = PipWindowClassifier.classify(
+            candidates = rotatingCandidates,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            allowFloatingFallback = true
+        )
+        assertEquals(NetflixWindowMode.FULLSCREEN, duringRotation.mode)
+        assertEquals(WindowRect(11, 4, 2391, 1075), duringRotation.bounds)
+
+        // Once rotation completes and PiP settles into a portrait small window -> switch cleanly to PIP
+        val settledPipRect = WindowRect(500, 1500, 1040, 1820)
+        val settled = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = "com.google.android.apps.nexuslauncher",
+                    isInPipMode = false,
+                    bounds = WindowRect(0, 0, 1080, 2400),
+                    title = "ホーム",
+                    windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+                ),
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = false,
+                    bounds = settledPipRect,
+                    title = "ビデオプレーヤー",
+                    windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400,
+            allowFloatingFallback = true
+        )
+        assertEquals(NetflixWindowMode.PIP, settled.mode)
+        assertEquals(settledPipRect, settled.bounds)
+    }
 }
