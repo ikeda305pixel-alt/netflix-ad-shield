@@ -9,26 +9,23 @@ enum class WatchdogDecision {
  * Pure Kotlin state machine for PayPay-safe dynamic Accessibility toggling with PiP support.
  * Priority rules:
  * 1) Blocked payment/finance/government apps (PayPay, Rakuten Pay, dPay, banks, etc.) ALWAYS
- *    force DISABLE immediately with zero delay, even if Netflix PiP or playback is active.
- * 2) When staying on a blocked app (no new resume events), remain DISABLED even with active PiP.
- * 3) While Netflix is foreground OR a Netflix PiP/playback session is active on a non-blocked
- *    app or launcher, keep Accessibility ENABLED.
- * 4) When no Netflix PiP/session is active, keep existing SystemUI single-tick grace and
- *    immediate DISABLE on other apps or screen off.
+ *    force DISABLE immediately with zero delay (0ms), even if latched or Netflix PiP/ad is active.
+ * 2) Screen off (onScreenOff) ALWAYS forces DISABLE immediately and clears the latch.
+ * 3) Once enabled by Netflix (or active PiP/session), STAY latched ENABLED across non-blocked
+ *    apps and launchers (nexuslauncher, googlequicksearchbox, Chrome, LINE, SystemUI, etc.) so
+ *    PiP on Pixel 7a is never dropped by Watchdog tearing down the AccessibilityService.
  */
 class WatchdogDecisionEngine(
     private val netflixPackage: String = DEFAULT_NETFLIX_PACKAGE,
     private val systemUiPackage: String = DEFAULT_SYSTEM_UI_PACKAGE,
+    @Suppress("UNUSED_PARAMETER")
     private val systemUiGraceTicks: Int = 1,
     private val blockedPackages: Set<String> = DEFAULT_BLOCKED_PACKAGES,
+    @Suppress("UNUSED_PARAMETER")
     private val pipTransitionGraceMs: Long = DEFAULT_PIP_TRANSITION_GRACE_MS
 ) {
     private var lastEffectivePackage: String? = null
-    private var isExpectedEnabled: Boolean = false
-    private var consecutiveSystemUiTicks: Int = 0
-    private var pipGraceUntilMs: Long = 0L
-    private var wasNetflixOrAdActive: Boolean = false
-    private var graceExhaustedForAd: Boolean = false
+    private var isLatchedEnabled: Boolean = false
 
     var lastReason: String = "INIT"
         private set
@@ -40,17 +37,14 @@ class WatchdogDecisionEngine(
     fun onForegroundPackageSampled(
         latestResumedPackage: String?,
         hasActiveNetflixPipOrSession: Boolean = false,
+        @Suppress("UNUSED_PARAMETER")
         nowMs: Long = 0L,
         isAdActive: Boolean = false
     ): WatchdogDecision {
         // Priority 1: Blocked payment/finance apps ALWAYS turn Accessibility OFF immediately (0ms)
         if (isBlockedPackage(latestResumedPackage)) {
-            consecutiveSystemUiTicks = 0
-            pipGraceUntilMs = 0L
-            wasNetflixOrAdActive = false
-            graceExhaustedForAd = false
+            isLatchedEnabled = false
             lastEffectivePackage = latestResumedPackage
-            isExpectedEnabled = false
             lastReason = "WATCHDOG_OFF(${shortPkg(latestResumedPackage)})"
             return WatchdogDecision.DISABLE
         }
@@ -58,46 +52,28 @@ class WatchdogDecisionEngine(
         // Priority 2: No new foreground transition in the recent lookback window
         if (latestResumedPackage == null) {
             if (isBlockedPackage(lastEffectivePackage)) {
-                pipGraceUntilMs = 0L
-                wasNetflixOrAdActive = false
-                graceExhaustedForAd = false
-                isExpectedEnabled = false
+                isLatchedEnabled = false
                 lastReason = "WATCHDOG_OFF(${shortPkg(lastEffectivePackage)})"
                 return WatchdogDecision.DISABLE
             }
             if (hasActiveNetflixPipOrSession) {
-                pipGraceUntilMs = 0L
-                wasNetflixOrAdActive = true
-                graceExhaustedForAd = false
-                isExpectedEnabled = true
+                isLatchedEnabled = true
                 lastReason = "WATCHDOG_ON(pip)"
                 return WatchdogDecision.ENABLE
             }
-            if (isExpectedEnabled && lastEffectivePackage == netflixPackage) {
-                wasNetflixOrAdActive = true
-                lastReason = "WATCHDOG_ON(netflix)"
+            if (isLatchedEnabled || isAdActive) {
+                isLatchedEnabled = true
+                lastReason = "WATCHDOG_LATCH(${shortPkg(lastEffectivePackage)})"
                 return WatchdogDecision.ENABLE
             }
-            if (nowMs > 0L && pipGraceUntilMs > nowMs) {
-                isExpectedEnabled = true
-                lastReason = "WATCHDOG_GRACE(${shortPkg(lastEffectivePackage)})"
-                return WatchdogDecision.ENABLE
-            }
-            pipGraceUntilMs = 0L
-            wasNetflixOrAdActive = false
-            isExpectedEnabled = false
             lastReason = "WATCHDOG_OFF(${shortPkg(lastEffectivePackage)})"
             return WatchdogDecision.DISABLE
         }
 
-        // Priority 3: Netflix itself is foreground
+        // Priority 3: Netflix itself is foreground -> latch ON
         if (latestResumedPackage == netflixPackage) {
             lastEffectivePackage = netflixPackage
-            consecutiveSystemUiTicks = 0
-            pipGraceUntilMs = 0L
-            wasNetflixOrAdActive = true
-            graceExhaustedForAd = false
-            isExpectedEnabled = true
+            isLatchedEnabled = true
             lastReason = "WATCHDOG_ON(netflix)"
             return WatchdogDecision.ENABLE
         }
@@ -105,96 +81,41 @@ class WatchdogDecisionEngine(
         // Priority 4: SystemUI (volume bar, notification shade, etc.)
         if (latestResumedPackage == systemUiPackage) {
             if (isBlockedPackage(lastEffectivePackage)) {
-                pipGraceUntilMs = 0L
-                isExpectedEnabled = false
+                isLatchedEnabled = false
                 lastReason = "WATCHDOG_OFF(${shortPkg(lastEffectivePackage)})"
                 return WatchdogDecision.DISABLE
             }
-            if (hasActiveNetflixPipOrSession) {
-                consecutiveSystemUiTicks = 0
-                pipGraceUntilMs = 0L
-                wasNetflixOrAdActive = true
-                graceExhaustedForAd = false
-                isExpectedEnabled = true
-                lastReason = "WATCHDOG_ON(pip_systemui)"
+            if (hasActiveNetflixPipOrSession || isLatchedEnabled || isAdActive) {
+                isLatchedEnabled = true
+                lastReason = "WATCHDOG_LATCH(systemui)"
                 return WatchdogDecision.ENABLE
             }
-            if (nowMs > 0L && pipGraceUntilMs > nowMs) {
-                isExpectedEnabled = true
-                lastReason = "WATCHDOG_GRACE(systemui)"
-                return WatchdogDecision.ENABLE
-            }
-            if (isExpectedEnabled && consecutiveSystemUiTicks < systemUiGraceTicks) {
-                consecutiveSystemUiTicks++
-                lastReason = "WATCHDOG_GRACE(systemui)"
-                return WatchdogDecision.ENABLE
-            }
-            consecutiveSystemUiTicks = 0
-            pipGraceUntilMs = 0L
-            wasNetflixOrAdActive = false
-            lastEffectivePackage = systemUiPackage
-            isExpectedEnabled = false
             lastReason = "WATCHDOG_OFF(systemui)"
             return WatchdogDecision.DISABLE
         }
 
-        // Priority 5: Any non-blocked app or launcher
-        consecutiveSystemUiTicks = 0
-        val eligibleForGrace = (
-            isExpectedEnabled && (lastEffectivePackage == netflixPackage || wasNetflixOrAdActive || isAdActive)
-            ) || (isAdActive && !graceExhaustedForAd)
+        // Priority 5: Any non-blocked app or launcher (nexuslauncher, googlequicksearchbox, Chrome, LINE, etc.)
         lastEffectivePackage = latestResumedPackage
 
         if (hasActiveNetflixPipOrSession) {
-            pipGraceUntilMs = 0L
-            wasNetflixOrAdActive = true
-            graceExhaustedForAd = false
-            isExpectedEnabled = true
+            isLatchedEnabled = true
             lastReason = "WATCHDOG_ON(pip_${shortPkg(latestResumedPackage)})"
             return WatchdogDecision.ENABLE
         }
 
-        if (nowMs > 0L && pipTransitionGraceMs > 0L) {
-            if (pipGraceUntilMs > 0L) {
-                return if (nowMs < pipGraceUntilMs) {
-                    isExpectedEnabled = true
-                    lastReason = "WATCHDOG_GRACE(${shortPkg(latestResumedPackage)})"
-                    WatchdogDecision.ENABLE
-                } else {
-                    pipGraceUntilMs = 0L
-                    wasNetflixOrAdActive = false
-                    graceExhaustedForAd = isAdActive
-                    isExpectedEnabled = false
-                    lastReason = "WATCHDOG_OFF(${shortPkg(latestResumedPackage)})"
-                    WatchdogDecision.DISABLE
-                }
-            }
-            if (eligibleForGrace) {
-                pipGraceUntilMs = nowMs + pipTransitionGraceMs
-                wasNetflixOrAdActive = false
-                isExpectedEnabled = true
-                lastReason = "WATCHDOG_GRACE(${shortPkg(latestResumedPackage)})"
-                return WatchdogDecision.ENABLE
-            }
-            if (!isAdActive) {
-                graceExhaustedForAd = false
-            }
+        if (isLatchedEnabled || isAdActive) {
+            isLatchedEnabled = true
+            lastReason = "WATCHDOG_LATCH(${shortPkg(latestResumedPackage)})"
+            return WatchdogDecision.ENABLE
         }
 
-        pipGraceUntilMs = 0L
-        wasNetflixOrAdActive = false
-        isExpectedEnabled = false
         lastReason = "WATCHDOG_OFF(${shortPkg(latestResumedPackage)})"
         return WatchdogDecision.DISABLE
     }
 
     fun onScreenOff(): WatchdogDecision {
-        consecutiveSystemUiTicks = 0
-        pipGraceUntilMs = 0L
-        wasNetflixOrAdActive = false
-        graceExhaustedForAd = false
+        isLatchedEnabled = false
         lastEffectivePackage = null
-        isExpectedEnabled = false
         lastReason = "WATCHDOG_OFF(screen_off)"
         return WatchdogDecision.DISABLE
     }

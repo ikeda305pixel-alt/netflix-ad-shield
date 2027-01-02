@@ -64,6 +64,8 @@ class NetflixAdShieldService : AccessibilityService() {
     private var lastValidPipBounds: WindowRect? = null
     private var missingWindowSinceMs: Long = 0L
     private var pipBoundsNullSinceMs: Long = 0L
+    private var previousWindowMode: NetflixWindowMode = NetflixWindowMode.NONE
+    private var hasLoggedWindowDumpForCurrentTransition: Boolean = false
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -282,7 +284,7 @@ class NetflixAdShieldService : AccessibilityService() {
         if (missingWindowSinceMs == 0L) {
             missingWindowSinceMs = nowMs
             hasActiveNetflixWindow = true
-            ShieldEventLog.record("PIP_WINDOW_GRACE", "hold_800ms")
+            ShieldEventLog.record("PIP_WINDOW_GRACE", "hold_1500ms")
             return true
         }
         val elapsedMissing = (nowMs - missingWindowSinceMs).coerceAtLeast(0L)
@@ -342,10 +344,8 @@ class NetflixAdShieldService : AccessibilityService() {
     private fun inspectNetflixWindow(): Pair<NetflixWindowState, AccessibilityNodeInfo?> {
         val (screenW, screenH) = getScreenDimensions()
         val rect = Rect()
-        val candidates = mutableListOf<AccessibilityWindowCandidate>()
-        var matchedRoot: AccessibilityNodeInfo? = null
-        var matchedIsPip = false
-        var matchedArea = -1L
+        val allCandidates = mutableListOf<AccessibilityWindowCandidate>()
+        val rootsByCandidate = mutableListOf<AccessibilityNodeInfo?>()
 
         val windowList = try {
             windows
@@ -362,44 +362,96 @@ class NetflixAdShieldService : AccessibilityService() {
                     false
                 }
                 val pkg = root?.packageName?.toString()
-                val titleMatchesNetflix = win.title?.toString()?.contains("Netflix", ignoreCase = true) == true
-
-                val isNetflixCandidate = when {
-                    pkg == NETFLIX_PACKAGE -> true
-                    root == null && isPip && titleMatchesNetflix -> true
-                    else -> false
+                val title = win.title?.toString()
+                val compatType = when (win.type) {
+                    android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION ->
+                        PipWindowClassifier.TYPE_APPLICATION_COMPAT
+                    android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD ->
+                        PipWindowClassifier.TYPE_INPUT_METHOD_COMPAT
+                    android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM ->
+                        PipWindowClassifier.TYPE_SYSTEM_COMPAT
+                    android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ->
+                        PipWindowClassifier.TYPE_ACCESSIBILITY_OVERLAY_COMPAT
+                    else -> win.type
                 }
-                if (!isNetflixCandidate) continue
-
                 win.getBoundsInScreen(rect)
                 val wr = WindowRect(rect.left, rect.top, rect.right, rect.bottom)
-                candidates.add(AccessibilityWindowCandidate(NETFLIX_PACKAGE, isPip, wr))
+                allCandidates.add(
+                    AccessibilityWindowCandidate(
+                        packageName = pkg,
+                        isInPipMode = isPip,
+                        bounds = wr,
+                        title = title,
+                        windowType = compatType
+                    )
+                )
+                rootsByCandidate.add(root)
+            }
+        }
 
-                val clamped = wr.clampTo(screenW, screenH)
-                if (clamped.isValid()) {
-                    if (isPip && !matchedIsPip) {
-                        matchedRoot = root
-                        matchedIsPip = true
-                        matchedArea = clamped.area
-                    } else if (!matchedIsPip && clamped.area > matchedArea) {
-                        matchedRoot = root
-                        matchedArea = clamped.area
+        if (allCandidates.isEmpty()) {
+            val active = rootInActiveWindow
+            if (active?.packageName?.toString() == NETFLIX_PACKAGE) {
+                active.getBoundsInScreen(rect)
+                val wr = WindowRect(rect.left, rect.top, rect.right, rect.bottom)
+                allCandidates.add(
+                    AccessibilityWindowCandidate(
+                        packageName = NETFLIX_PACKAGE,
+                        isInPipMode = false,
+                        bounds = wr,
+                        title = null,
+                        windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+                    )
+                )
+                rootsByCandidate.add(active)
+            }
+        }
+
+        val state = PipWindowClassifier.classify(
+            candidates = allCandidates,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            netflixPackage = NETFLIX_PACKAGE,
+            allowFloatingFallback = stateMachine.isActive(),
+            selfPackage = applicationContext.packageName
+        )
+
+        var matchedRoot: AccessibilityNodeInfo? = null
+        if (state.mode != NetflixWindowMode.NONE && state.bounds != null) {
+            val targetBounds = state.bounds
+            // Prefer a root whose clamped bounds match the selected window (Netflix package first)
+            for (i in allCandidates.indices) {
+                val c = allCandidates[i]
+                if (c.packageName == NETFLIX_PACKAGE && c.bounds.clampTo(screenW, screenH) == targetBounds) {
+                    matchedRoot = rootsByCandidate[i]
+                    if (matchedRoot != null) break
+                }
+            }
+            if (matchedRoot == null) {
+                for (i in allCandidates.indices) {
+                    val c = allCandidates[i]
+                    if (c.packageName != applicationContext.packageName &&
+                        c.windowType != PipWindowClassifier.TYPE_ACCESSIBILITY_OVERLAY_COMPAT &&
+                        c.bounds.clampTo(screenW, screenH) == targetBounds
+                    ) {
+                        matchedRoot = rootsByCandidate[i]
+                        if (matchedRoot != null) break
                     }
                 }
             }
         }
 
-        if (candidates.isEmpty()) {
-            val active = rootInActiveWindow
-            if (active?.packageName?.toString() == NETFLIX_PACKAGE) {
-                active.getBoundsInScreen(rect)
-                val wr = WindowRect(rect.left, rect.top, rect.right, rect.bottom)
-                candidates.add(AccessibilityWindowCandidate(NETFLIX_PACKAGE, false, wr))
-                matchedRoot = active
-            }
+        // Record single-line debug window dump on FULLSCREEN -> PIP (or NONE while ad active) transition
+        val isLeavingFullscreen = previousWindowMode == NetflixWindowMode.FULLSCREEN &&
+            (state.mode == NetflixWindowMode.PIP || (state.mode == NetflixWindowMode.NONE && stateMachine.isActive()))
+        if (isLeavingFullscreen && !hasLoggedWindowDumpForCurrentTransition) {
+            hasLoggedWindowDumpForCurrentTransition = true
+            ShieldEventLog.record("WIN_DUMP", PipWindowClassifier.summarizeWindows(allCandidates))
+        } else if (state.mode == NetflixWindowMode.FULLSCREEN) {
+            hasLoggedWindowDumpForCurrentTransition = false
         }
+        previousWindowMode = state.mode
 
-        val state = PipWindowClassifier.classify(candidates, screenW, screenH, NETFLIX_PACKAGE)
         currentWindowState = state
         hasActiveNetflixWindow = (state.mode != NetflixWindowMode.NONE)
         isInPipMode = (state.mode == NetflixWindowMode.PIP)
@@ -592,6 +644,8 @@ class NetflixAdShieldService : AccessibilityService() {
         lastValidPipBounds = null
         missingWindowSinceMs = 0L
         pipBoundsNullSinceMs = 0L
+        previousWindowMode = NetflixWindowMode.NONE
+        hasLoggedWindowDumpForCurrentTransition = false
     }
 
     private fun cleanupEverything() {
@@ -617,7 +671,7 @@ class NetflixAdShieldService : AccessibilityService() {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val POLL_INTERVAL_MS = 600L
         private const val PIP_ACTIVE_POLL_INTERVAL_MS = 250L
-        private const val PIP_MISSING_WINDOW_GRACE_MS = 800L
+        private const val PIP_MISSING_WINDOW_GRACE_MS = 1_500L
         private const val PIP_BOUNDS_NULL_GRACE_MS = 500L
         private const val DEFAULT_END_DEBOUNCE_MS = 1800L
         private const val AUTO_PAUSE_UNMUTE_DELAY_MS = 200L

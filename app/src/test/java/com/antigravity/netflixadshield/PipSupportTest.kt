@@ -208,4 +208,189 @@ class PipSupportTest {
         assertTrue(buf.snapshot().isEmpty())
         assertEquals("EMPTY", buf.format("EMPTY"))
     }
+
+    @Test
+    fun detectsPipWindowByIsInPipModeFlagRegardlessOfPackageOrTitle() {
+        val pipRect = WindowRect(500, 1500, 1040, 1820)
+        val state = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = "com.google.android.apps.nexuslauncher",
+                    isInPipMode = false,
+                    bounds = WindowRect(0, 0, 1080, 2400)
+                ),
+                AccessibilityWindowCandidate(
+                    packageName = "com.android.systemui",
+                    isInPipMode = true,
+                    bounds = pipRect,
+                    title = null,
+                    windowType = PipWindowClassifier.TYPE_SYSTEM_COMPAT
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.PIP, state.mode)
+        assertEquals(pipRect, state.bounds)
+    }
+
+    @Test
+    fun detectsPipWindowByJapaneseOrEnglishPipTitleAndIgnoresFullscreenTitle() {
+        val pipRect = WindowRect(480, 1520, 1040, 1840)
+
+        val jpPip = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = "com.android.systemui",
+                    isInPipMode = false,
+                    bounds = pipRect,
+                    title = "ピクチャー イン ピクチャー"
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.PIP, jpPip.mode)
+        assertEquals(pipRect, jpPip.bounds)
+
+        val enPip = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = false,
+                    bounds = pipRect,
+                    title = "Picture-in-picture"
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.PIP, enPip.mode)
+        assertEquals(pipRect, enPip.bounds)
+
+        val shortPip = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = false,
+                    bounds = pipRect,
+                    title = "PiP window"
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.PIP, shortPip.mode)
+        assertEquals(pipRect, shortPip.bounds)
+
+        // Fullscreen Chrome tab mentioning PiP must NOT trigger
+        val fullscreenChrome = PipWindowClassifier.classify(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = chrome,
+                    isInPipMode = false,
+                    bounds = WindowRect(0, 0, 1080, 2400),
+                    title = "Picture-in-picture guide"
+                )
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(NetflixWindowMode.NONE, fullscreenChrome.mode)
+        assertNull(fullscreenChrome.bounds)
+    }
+
+    @Test
+    fun detectsFloatingSmallRectFallbackOnlyWhenAllowedAndIgnoresSelfOverlayAndIme() {
+        val floatingRect = WindowRect(420, 1480, 1020, 1820) // 600x340 = 204,000 (~7.8% of 1080x2400)
+        val candidates = listOf(
+            // Self black mask overlay must be excluded
+            AccessibilityWindowCandidate(
+                packageName = PipWindowClassifier.DEFAULT_SELF_PACKAGE,
+                isInPipMode = false,
+                bounds = WindowRect(400, 1400, 1040, 1900),
+                windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+            ),
+            // Any accessibility overlay must be excluded
+            AccessibilityWindowCandidate(
+                packageName = null,
+                isInPipMode = false,
+                bounds = WindowRect(300, 1200, 900, 1700),
+                windowType = PipWindowClassifier.TYPE_ACCESSIBILITY_OVERLAY_COMPAT
+            ),
+            // IME keyboard must be excluded
+            AccessibilityWindowCandidate(
+                packageName = "com.google.android.inputmethod.latin",
+                isInPipMode = false,
+                bounds = WindowRect(0, 1600, 1080, 2400),
+                windowType = PipWindowClassifier.TYPE_INPUT_METHOD_COMPAT
+            ),
+            // Too small (< 150px) must be excluded
+            AccessibilityWindowCandidate(
+                packageName = "com.android.systemui",
+                isInPipMode = false,
+                bounds = WindowRect(0, 0, 1080, 90),
+                windowType = PipWindowClassifier.TYPE_SYSTEM_COMPAT
+            ),
+            // Fullscreen launcher (> 55%) must be excluded
+            AccessibilityWindowCandidate(
+                packageName = "com.google.android.apps.nexuslauncher",
+                isInPipMode = false,
+                bounds = WindowRect(0, 0, 1080, 2400),
+                windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+            ),
+            // Valid floating candidate
+            AccessibilityWindowCandidate(
+                packageName = "com.android.systemui",
+                isInPipMode = false,
+                bounds = floatingRect,
+                windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+            )
+        )
+
+        // Disabled fallback -> NONE
+        val disabled = PipWindowClassifier.classify(
+            candidates = candidates,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            allowFloatingFallback = false
+        )
+        assertEquals(NetflixWindowMode.NONE, disabled.mode)
+
+        // Enabled fallback -> picks the valid floating rectangle
+        val enabled = PipWindowClassifier.classify(
+            candidates = candidates,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            allowFloatingFallback = true
+        )
+        assertEquals(NetflixWindowMode.PIP, enabled.mode)
+        assertEquals(floatingRect, enabled.bounds)
+    }
+
+    @Test
+    fun summarizesWindowsIntoCompactSingleLine() {
+        val summary = PipWindowClassifier.summarizeWindows(
+            candidates = listOf(
+                AccessibilityWindowCandidate(
+                    packageName = "com.google.android.apps.nexuslauncher",
+                    isInPipMode = false,
+                    bounds = WindowRect(0, 0, 1080, 2400),
+                    title = "Home",
+                    windowType = PipWindowClassifier.TYPE_APPLICATION_COMPAT
+                ),
+                AccessibilityWindowCandidate(
+                    packageName = null,
+                    isInPipMode = true,
+                    bounds = WindowRect(500, 1500, 1040, 1820),
+                    title = "ピクチャー イン ピクチャー",
+                    windowType = PipWindowClassifier.TYPE_SYSTEM_COMPAT
+                )
+            ),
+            maxLength = 120
+        )
+        assertTrue(summary.contains("nexuslauncher/Home/t1/p0[0,0-1080,2400]"))
+        assertTrue(summary.contains("null/ピクチャー イン ピクチャー/t3/p1[500,1500-1040,1820]"))
+        assertTrue(summary.length <= 120)
+    }
 }
