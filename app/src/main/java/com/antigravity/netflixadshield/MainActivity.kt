@@ -15,6 +15,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.antigravity.netflixadshield.core.ShieldEventLog
 import com.antigravity.netflixadshield.data.DiagnosticLogStore
 import com.antigravity.netflixadshield.data.ShieldPreferences
 import com.antigravity.netflixadshield.databinding.ActivityMainBinding
@@ -81,12 +82,14 @@ class MainActivity : AppCompatActivity() {
         bindInitialValues()
         bindListeners()
         observeWatchdogState()
+        observeRecentEvents()
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionStatus()
         refreshDiagnosticLogView()
+        binding.txtRecentEvents.text = ShieldEventLog.format(getString(R.string.recent_events_empty))
     }
 
     override fun onDestroy() {
@@ -270,6 +273,17 @@ class MainActivity : AppCompatActivity() {
             NetflixWatchdogService.uiState.collect {
                 if (!isFinishing && !isDestroyed) {
                     refreshPermissionStatus()
+                }
+            }
+        }
+    }
+
+    private fun observeRecentEvents() {
+        uiScope.launch {
+            ShieldEventLog.eventsFlow.collect {
+                if (!isFinishing && !isDestroyed) {
+                    binding.txtRecentEvents.text =
+                        ShieldEventLog.format(getString(R.string.recent_events_empty))
                 }
             }
         }

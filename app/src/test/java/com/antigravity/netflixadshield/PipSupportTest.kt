@@ -7,6 +7,7 @@ import com.antigravity.netflixadshield.core.MediaSessionAdSignalEvaluator
 import com.antigravity.netflixadshield.core.MediaSessionSnapshot
 import com.antigravity.netflixadshield.core.NetflixWindowMode
 import com.antigravity.netflixadshield.core.PipWindowClassifier
+import com.antigravity.netflixadshield.core.ShieldEventBuffer
 import com.antigravity.netflixadshield.core.WindowRect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -175,11 +176,36 @@ class PipSupportTest {
     @Test
     fun parsesJapaneseEnglishAndClockAdCountdowns() {
         assertEquals(23_000L, AdCountdownParser.parseRemainingMs("2本中1本目の広告を再生中です。残り23秒です"))
+        assertEquals(25_000L, AdCountdownParser.parseRemainingMs("残り 25 秒"))
+        assertEquals(25_000L, AdCountdownParser.parseRemainingMs("25秒残り"))
         assertEquals(70_000L, AdCountdownParser.parseRemainingMs("残り1分10秒です"))
         assertEquals(15_000L, AdCountdownParser.parseRemainingMs("Playing ad 1 of 2. 15 seconds remaining"))
+        assertEquals(25_000L, AdCountdownParser.parseRemainingMs("25s left"))
+        assertEquals(75_000L, AdCountdownParser.parseRemainingMs("1m 15s remaining"))
         assertEquals(30_000L, AdCountdownParser.parseRemainingMs("広告・0:30"))
+        assertEquals(25_000L, AdCountdownParser.parseRemainingMs("0:25"))
         assertEquals(90_000L, AdCountdownParser.parseRemainingMs("残り120秒です"))
+        assertNull(AdCountdownParser.parseRemainingMs("広告 1/2"))
         assertNull(AdCountdownParser.parseRemainingMs("Stranger Things 42:15"))
         assertNull(AdCountdownParser.parseRemainingMs(null))
+    }
+
+    @Test
+    fun shieldEventBufferRetainsLatestFiveEntriesNewestFirstAndClears() {
+        val buf = ShieldEventBuffer(maxEntries = 5)
+        assertEquals("EMPTY", buf.format("EMPTY"))
+
+        for (i in 1..7) {
+            buf.record("EVT_$i", "d$i", timestampLabel = "12:00:0$i")
+        }
+
+        val snap = buf.snapshot()
+        assertEquals(5, snap.size)
+        assertEquals("12:00:07 EVT_7(d7)", snap[0])
+        assertEquals("12:00:03 EVT_3(d3)", snap[4])
+
+        buf.clear()
+        assertTrue(buf.snapshot().isEmpty())
+        assertEquals("EMPTY", buf.format("EMPTY"))
     }
 }

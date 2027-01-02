@@ -10,8 +10,18 @@ object AdCountdownParser {
 
     private val JP_MIN_SEC_REGEX = Regex("""残り\s*(\d+)\s*分\s*(\d+)\s*秒""")
     private val JP_SEC_REGEX = Regex("""残り\s*(\d+)\s*秒""")
-    private val EN_SEC_REGEX = Regex("""(\d+)\s*seconds?\s*(?:remaining|left)""", RegexOption.IGNORE_CASE)
+    private val JP_SEC_SUFFIX_REGEX = Regex("""(\d+)\s*秒\s*残り""")
+    private val EN_MIN_SEC_REGEX = Regex(
+        """(\d+)\s*(?:m|min(?:utes?)?)\s*(\d+)\s*(?:s|sec(?:onds?)?)\s*(?:remaining|left)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EN_SEC_REGEX = Regex(
+        """(\d+)\s*(?:seconds?|secs?|s)\s*(?:remaining|left)""",
+        RegexOption.IGNORE_CASE
+    )
     private val CLOCK_MM_SS_REGEX = Regex("""(?<!\d)(\d{1,2}):(\d{2})(?!\d)""")
+    private val STANDALONE_CLOCK_REGEX = Regex("""^\s*(\d{1,2}):(\d{2})\s*$""")
+    private const val MAX_STANDALONE_CLOCK_SECONDS = 300L
 
     fun parseRemainingMs(signal: String?): Long? {
         if (signal.isNullOrBlank()) return null
@@ -27,13 +37,39 @@ object AdCountdownParser {
             return clampMs(sec * 1000L)
         }
 
+        JP_SEC_SUFFIX_REGEX.find(signal)?.let { m ->
+            val sec = m.groupValues[1].toLongOrNull() ?: return null
+            return clampMs(sec * 1000L)
+        }
+
+        EN_MIN_SEC_REGEX.find(signal)?.let { m ->
+            val min = m.groupValues[1].toLongOrNull() ?: return null
+            val sec = m.groupValues[2].toLongOrNull() ?: return null
+            return clampMs((min * 60L + sec) * 1000L)
+        }
+
         EN_SEC_REGEX.find(signal)?.let { m ->
             val sec = m.groupValues[1].toLongOrNull() ?: return null
             return clampMs(sec * 1000L)
         }
 
+        STANDALONE_CLOCK_REGEX.matchEntire(signal)?.let { m ->
+            val min = m.groupValues[1].toLongOrNull() ?: return null
+            val sec = m.groupValues[2].toLongOrNull() ?: return null
+            val totalSec = min * 60L + sec
+            if (totalSec in 1L..MAX_STANDALONE_CLOCK_SECONDS) {
+                return clampMs(totalSec * 1000L)
+            }
+            return null
+        }
+
         val lower = signal.lowercase()
-        val hasAdHint = lower.contains("広告") || lower.contains("ad")
+        val hasAdHint = lower.contains("広告") ||
+            lower.contains("ad") ||
+            lower.contains("残り") ||
+            lower.contains("cm") ||
+            lower.contains("remaining") ||
+            lower.contains("left")
         if (hasAdHint) {
             CLOCK_MM_SS_REGEX.find(signal)?.let { m ->
                 val min = m.groupValues[1].toLongOrNull() ?: return null

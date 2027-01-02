@@ -34,7 +34,8 @@ class AdShieldStateMachine(
     private var maxShieldMs: Long = 90_000L,
     private var manualCooldownMs: Long = 15_000L,
     private var timeoutCooldownMs: Long = 10_000L,
-    private var autoPauseOnAdEnd: Boolean = true
+    private var autoPauseOnAdEnd: Boolean = true,
+    private var pipNoCountdownFallbackMs: Long = 30_000L
 ) {
     private var active: Boolean = false
     private var startedAtMs: Long = 0L
@@ -42,6 +43,10 @@ class AdShieldStateMachine(
     private var lastSignal: String? = null
     private var cooldownUntilMs: Long = 0L
     private var estimatedAdEndAtMs: Long = 0L
+    private var pipFallbackArmed: Boolean = false
+
+    var lastEventNote: String? = null
+        private set
 
     fun updateThresholds(
         endDebounceMs: Long,
@@ -68,6 +73,8 @@ class AdShieldStateMachine(
         isPipMode: Boolean = false,
         mediaIndicatesContentResumed: Boolean = false
     ): ShieldAction {
+        lastEventNote = null
+
         if (!isNetflixForeground) {
             return if (active) {
                 resetActive()
@@ -92,22 +99,37 @@ class AdShieldStateMachine(
                 }
                 AdCountdownParser.parseRemainingMs(detection.matchedSignal)?.let { remainingMs ->
                     estimatedAdEndAtMs = nowMs + remainingMs
+                    pipFallbackArmed = false
                 }
                 return ShieldAction.Keep(elapsed, lastSignal)
             }
 
             if (mediaIndicatesContentResumed) {
+                if (estimatedAdEndAtMs > 0L || pipFallbackArmed) {
+                    lastEventNote = "MEDIA_RESUMED"
+                }
                 estimatedAdEndAtMs = 0L
-            } else if (isPipMode && estimatedAdEndAtMs > nowMs) {
+                pipFallbackArmed = false
+            } else if (isPipMode) {
                 // During PiP, Netflix may hide Accessibility ad badge nodes while the ad continues.
-                // Hold the mute/mask until the last known remaining countdown elapses.
-                lastDetectedAtMs = nowMs
-                val remainingSec = ((estimatedAdEndAtMs - nowMs + 999L) / 1000L).coerceAtLeast(1L)
-                return ShieldAction.Keep(elapsed, "PiP広告ミュート中 (残り約${remainingSec}秒)")
+                // If no countdown was parsed in fullscreen, arm a bounded fallback hold (default 30s).
+                if (estimatedAdEndAtMs == 0L && !pipFallbackArmed && pipNoCountdownFallbackMs > 0L) {
+                    estimatedAdEndAtMs = nowMs + pipNoCountdownFallbackMs
+                    pipFallbackArmed = true
+                    lastEventNote = "COUNTDOWN_NONE_FALLBACK_${pipNoCountdownFallbackMs / 1000L}S"
+                }
+                if (estimatedAdEndAtMs > nowMs) {
+                    lastDetectedAtMs = nowMs
+                    val remainingSec = ((estimatedAdEndAtMs - nowMs + 999L) / 1000L).coerceAtLeast(1L)
+                    return ShieldAction.Keep(elapsed, "PiP広告ミュート中 (残り約${remainingSec}秒)")
+                }
             }
 
             val missingForMs = (nowMs - lastDetectedAtMs).coerceAtLeast(0L)
             return if (missingForMs >= endDebounceMs) {
+                if (isPipMode && !mediaIndicatesContentResumed && lastEventNote == null && estimatedAdEndAtMs == 0L) {
+                    lastEventNote = "COUNTDOWN_NONE_DEBOUNCE_END"
+                }
                 resetActive()
                 ShieldAction.Deactivate(
                     reason = DeactivateReason.AD_ENDED,
@@ -131,6 +153,7 @@ class AdShieldStateMachine(
             estimatedAdEndAtMs = AdCountdownParser.parseRemainingMs(detection.matchedSignal)
                 ?.let { remainingMs -> nowMs + remainingMs }
                 ?: 0L
+            pipFallbackArmed = false
             return ShieldAction.Activate(lastSignal)
         }
 
@@ -171,5 +194,6 @@ class AdShieldStateMachine(
         lastDetectedAtMs = 0L
         lastSignal = null
         estimatedAdEndAtMs = 0L
+        pipFallbackArmed = false
     }
 }

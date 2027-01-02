@@ -23,6 +23,7 @@ import com.antigravity.netflixadshield.core.NetflixWindowMode
 import com.antigravity.netflixadshield.core.NetflixWindowState
 import com.antigravity.netflixadshield.core.PipWindowClassifier
 import com.antigravity.netflixadshield.core.ShieldAction
+import com.antigravity.netflixadshield.core.ShieldEventLog
 import com.antigravity.netflixadshield.core.UiNodeSnapshot
 import com.antigravity.netflixadshield.core.WindowRect
 import com.antigravity.netflixadshield.data.DiagnosticLogStore
@@ -60,6 +61,9 @@ class NetflixAdShieldService : AccessibilityService() {
     private var pollJob: Job? = null
     private var isNetflixForeground: Boolean = false
     private var currentWindowState: NetflixWindowState = NetflixWindowState(NetflixWindowMode.NONE, null)
+    private var lastValidPipBounds: WindowRect? = null
+    private var missingWindowSinceMs: Long = 0L
+    private var pipBoundsNullSinceMs: Long = 0L
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -78,7 +82,7 @@ class NetflixAdShieldService : AccessibilityService() {
         prefs = ShieldPreferences(this)
         logStore = DiagnosticLogStore(this)
         volumeController = VolumeController(this)
-        overlayManager = OverlayCoverManager(this)
+        overlayManager = OverlayCoverManager(this, useAccessibilityOverlay = true)
         ContextCompat.registerReceiver(
             this,
             screenOffReceiver,
@@ -91,7 +95,7 @@ class NetflixAdShieldService : AccessibilityService() {
         // When enabled dynamically by NetflixWatchdogService while Netflix is already visible
         // (fullscreen or PiP), begin scanning immediately without waiting for the next event.
         val (state, root) = inspectNetflixWindow()
-        if (state.mode != NetflixWindowMode.NONE && root != null) {
+        if (state.mode != NetflixWindowMode.NONE && (root != null || state.mode == NetflixWindowMode.PIP)) {
             isNetflixForeground = true
             onNetflixEntered()
         }
@@ -104,7 +108,7 @@ class NetflixAdShieldService : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             val (state, _) = inspectNetflixWindow()
             if (state.mode == NetflixWindowMode.NONE) {
-                if (isNetflixForeground) {
+                if (isNetflixForeground && !handleMissingWindowDuringActiveAd(SystemClock.elapsedRealtime())) {
                     onNetflixLeft()
                 }
             } else {
@@ -114,9 +118,10 @@ class NetflixAdShieldService : AccessibilityService() {
                 } else {
                     updateDiagnosticPillVisibility()
                     if (state.mode == NetflixWindowMode.PIP && stateMachine.isActive() && prefs.screenCoverEnabled) {
+                        val effectiveBounds = resolveEffectivePipBounds(state.bounds, SystemClock.elapsedRealtime())
                         overlayManager.showOrUpdateCover(
                             mode = NetflixWindowMode.PIP,
-                            pipBounds = state.bounds,
+                            pipBounds = effectiveBounds,
                             elapsedMs = 0L,
                             signal = null,
                             onForceDismiss = {
@@ -140,7 +145,7 @@ class NetflixAdShieldService : AccessibilityService() {
         if (pkg != NETFLIX_PACKAGE) {
             val (state, _) = inspectNetflixWindow()
             if (state.mode == NetflixWindowMode.NONE) {
-                if (isNetflixForeground) {
+                if (isNetflixForeground && !handleMissingWindowDuringActiveAd(SystemClock.elapsedRealtime())) {
                     onNetflixLeft()
                 }
             } else {
@@ -152,9 +157,10 @@ class NetflixAdShieldService : AccessibilityService() {
                 } else {
                     updateDiagnosticPillVisibility()
                     if (state.mode == NetflixWindowMode.PIP && stateMachine.isActive() && prefs.screenCoverEnabled) {
+                        val effectiveBounds = resolveEffectivePipBounds(state.bounds, SystemClock.elapsedRealtime())
                         overlayManager.showOrUpdateCover(
                             mode = NetflixWindowMode.PIP,
-                            pipBounds = state.bounds,
+                            pipBounds = effectiveBounds,
                             elapsedMs = 0L,
                             signal = null,
                             onForceDismiss = {
@@ -247,8 +253,11 @@ class NetflixAdShieldService : AccessibilityService() {
 
                 val (state, _) = inspectNetflixWindow()
                 if (state.mode == NetflixWindowMode.NONE) {
-                    onNetflixLeft()
-                    break
+                    if (!handleMissingWindowDuringActiveAd(SystemClock.elapsedRealtime())) {
+                        onNetflixLeft()
+                        break
+                    }
+                    continue
                 }
                 updateDiagnosticPillVisibility()
                 if (prefs.isMasterEnabled) {
@@ -263,6 +272,45 @@ class NetflixAdShieldService : AccessibilityService() {
     private fun stopPolling() {
         pollJob?.cancel()
         pollJob = null
+    }
+
+    private fun handleMissingWindowDuringActiveAd(nowMs: Long): Boolean {
+        if (!stateMachine.isActive()) {
+            missingWindowSinceMs = 0L
+            return false
+        }
+        if (missingWindowSinceMs == 0L) {
+            missingWindowSinceMs = nowMs
+            hasActiveNetflixWindow = true
+            ShieldEventLog.record("PIP_WINDOW_GRACE", "hold_800ms")
+            return true
+        }
+        val elapsedMissing = (nowMs - missingWindowSinceMs).coerceAtLeast(0L)
+        return if (elapsedMissing < PIP_MISSING_WINDOW_GRACE_MS) {
+            hasActiveNetflixWindow = true
+            true
+        } else {
+            missingWindowSinceMs = 0L
+            false
+        }
+    }
+
+    private fun resolveEffectivePipBounds(currentBounds: WindowRect?, nowMs: Long): WindowRect? {
+        if (currentBounds != null && currentBounds.isValid()) {
+            lastValidPipBounds = currentBounds
+            pipBoundsNullSinceMs = 0L
+            return currentBounds
+        }
+        if (pipBoundsNullSinceMs == 0L) {
+            pipBoundsNullSinceMs = nowMs
+            ShieldEventLog.record("PIP_BOUNDS_NULL", "grace_500ms")
+        }
+        val elapsedNull = (nowMs - pipBoundsNullSinceMs).coerceAtLeast(0L)
+        return if (elapsedNull <= PIP_BOUNDS_NULL_GRACE_MS) {
+            lastValidPipBounds
+        } else {
+            lastValidPipBounds
+        }
     }
 
     private fun updateDiagnosticPillVisibility() {
@@ -307,18 +355,25 @@ class NetflixAdShieldService : AccessibilityService() {
 
         if (windowList != null) {
             for (win in windowList) {
-                val root = win.root ?: continue
-                val pkg = root.packageName?.toString()
-                if (pkg != NETFLIX_PACKAGE) continue
-
-                win.getBoundsInScreen(rect)
+                val root = win.root
                 val isPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     win.isInPictureInPictureMode
                 } else {
                     false
                 }
+                val pkg = root?.packageName?.toString()
+                val titleMatchesNetflix = win.title?.toString()?.contains("Netflix", ignoreCase = true) == true
+
+                val isNetflixCandidate = when {
+                    pkg == NETFLIX_PACKAGE -> true
+                    root == null && isPip && titleMatchesNetflix -> true
+                    else -> false
+                }
+                if (!isNetflixCandidate) continue
+
+                win.getBoundsInScreen(rect)
                 val wr = WindowRect(rect.left, rect.top, rect.right, rect.bottom)
-                candidates.add(AccessibilityWindowCandidate(pkg, isPip, wr))
+                candidates.add(AccessibilityWindowCandidate(NETFLIX_PACKAGE, isPip, wr))
 
                 val clamped = wr.clampTo(screenW, screenH)
                 if (clamped.isValid()) {
@@ -348,13 +403,29 @@ class NetflixAdShieldService : AccessibilityService() {
         currentWindowState = state
         hasActiveNetflixWindow = (state.mode != NetflixWindowMode.NONE)
         isInPipMode = (state.mode == NetflixWindowMode.PIP)
+        if (state.mode != NetflixWindowMode.NONE) {
+            missingWindowSinceMs = 0L
+        }
+        if (state.mode == NetflixWindowMode.PIP && state.bounds != null && state.bounds.isValid()) {
+            lastValidPipBounds = state.bounds
+            pipBoundsNullSinceMs = 0L
+        } else if (state.mode == NetflixWindowMode.FULLSCREEN) {
+            pipBoundsNullSinceMs = 0L
+        }
         return state to matchedRoot
     }
 
     private fun scanNetflixWindow(trigger: String) {
+        val nowMs = SystemClock.elapsedRealtime()
         val (windowState, root) = inspectNetflixWindow()
-        if (windowState.mode == NetflixWindowMode.NONE || root == null) {
-            if (isNetflixForeground) {
+        if (windowState.mode == NetflixWindowMode.NONE) {
+            if (isNetflixForeground && !handleMissingWindowDuringActiveAd(nowMs)) {
+                onNetflixLeft()
+            }
+            return
+        }
+        if (windowState.mode == NetflixWindowMode.FULLSCREEN && root == null) {
+            if (isNetflixForeground && !handleMissingWindowDuringActiveAd(nowMs)) {
                 onNetflixLeft()
             }
             return
@@ -366,7 +437,7 @@ class NetflixAdShieldService : AccessibilityService() {
             autoPauseOnAdEnd = prefs.autoPauseOnAdEndEnabled
         )
 
-        val nodes = collectUiNodes(root)
+        val nodes = if (root != null) collectUiNodes(root) else emptyList()
         val uiDetection = detectionEngine.evaluate(nodes, prefs.toRuleConfig())
 
         val mediaSnapshot = NetflixMediaSessionMonitor.queryNetflixMediaSnapshot(this)
@@ -381,12 +452,16 @@ class NetflixAdShieldService : AccessibilityService() {
         }
 
         val action = stateMachine.onScan(
-            nowMs = SystemClock.elapsedRealtime(),
+            nowMs = nowMs,
             isNetflixForeground = true,
             detection = combinedDetection,
             isPipMode = (windowState.mode == NetflixWindowMode.PIP),
             mediaIndicatesContentResumed = mediaAssessment.indicatesContentResumed
         )
+        isAdActive = stateMachine.isActive()
+        stateMachine.lastEventNote?.let { note ->
+            ShieldEventLog.record(note)
+        }
 
         if (action is ShieldAction.Activate && prefs.diagnosticModeEnabled) {
             serviceScope.launch(Dispatchers.IO) {
@@ -394,7 +469,12 @@ class NetflixAdShieldService : AccessibilityService() {
             }
         }
 
-        applyAction(action, windowState)
+        val effectiveState = if (windowState.mode == NetflixWindowMode.PIP) {
+            NetflixWindowState(NetflixWindowMode.PIP, resolveEffectivePipBounds(windowState.bounds, nowMs))
+        } else {
+            windowState
+        }
+        applyAction(action, effectiveState)
     }
 
     private fun captureDiagnosticSnapshotManually() {
@@ -416,6 +496,8 @@ class NetflixAdShieldService : AccessibilityService() {
     private fun applyAction(action: ShieldAction, windowState: NetflixWindowState) {
         when (action) {
             is ShieldAction.Activate -> {
+                isAdActive = true
+                ShieldEventLog.record("AD_ACTIVATE", windowState.mode.name)
                 endTransitionRunner.cancelPending()
                 if (prefs.autoMuteEnabled) {
                     volumeController.mute()
@@ -434,6 +516,7 @@ class NetflixAdShieldService : AccessibilityService() {
                 }
             }
             is ShieldAction.Keep -> {
+                isAdActive = true
                 if (prefs.screenCoverEnabled) {
                     overlayManager.showOrUpdateCover(
                         mode = windowState.mode,
@@ -448,6 +531,8 @@ class NetflixAdShieldService : AccessibilityService() {
                 }
             }
             is ShieldAction.Deactivate -> {
+                isAdActive = false
+                ShieldEventLog.record("SHIELD_DEACTIVATE", action.reason.name)
                 endTransitionRunner.runDeactivate(
                     action = action,
                     vibrateOnAdEnd = prefs.vibrateOnEndEnabled,
@@ -457,7 +542,9 @@ class NetflixAdShieldService : AccessibilityService() {
                     onVibrate = { volumeController.vibrateGentle() }
                 )
             }
-            ShieldAction.NoOp -> Unit
+            ShieldAction.NoOp -> {
+                isAdActive = stateMachine.isActive()
+            }
         }
     }
 
@@ -502,6 +589,9 @@ class NetflixAdShieldService : AccessibilityService() {
         currentWindowState = NetflixWindowState(NetflixWindowMode.NONE, null)
         hasActiveNetflixWindow = false
         isInPipMode = false
+        lastValidPipBounds = null
+        missingWindowSinceMs = 0L
+        pipBoundsNullSinceMs = 0L
     }
 
     private fun cleanupEverything() {
@@ -509,6 +599,7 @@ class NetflixAdShieldService : AccessibilityService() {
         resetWindowFlags()
         stopPolling()
         applyAction(stateMachine.onServiceDisabled(), currentWindowState)
+        isAdActive = stateMachine.isActive()
         if (::overlayManager.isInitialized) {
             overlayManager.hideAll()
         }
@@ -526,6 +617,8 @@ class NetflixAdShieldService : AccessibilityService() {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val POLL_INTERVAL_MS = 600L
         private const val PIP_ACTIVE_POLL_INTERVAL_MS = 250L
+        private const val PIP_MISSING_WINDOW_GRACE_MS = 800L
+        private const val PIP_BOUNDS_NULL_GRACE_MS = 500L
         private const val DEFAULT_END_DEBOUNCE_MS = 1800L
         private const val AUTO_PAUSE_UNMUTE_DELAY_MS = 200L
         private const val MAX_NODES_PER_SCAN = 250
@@ -540,6 +633,10 @@ class NetflixAdShieldService : AccessibilityService() {
 
         @Volatile
         var isInPipMode: Boolean = false
+            private set
+
+        @Volatile
+        var isAdActive: Boolean = false
             private set
 
         @Volatile

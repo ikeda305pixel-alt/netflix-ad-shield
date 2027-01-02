@@ -15,12 +15,14 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.antigravity.netflixadshield.MainActivity
 import com.antigravity.netflixadshield.R
 import com.antigravity.netflixadshield.core.MediaSessionAdSignalEvaluator
+import com.antigravity.netflixadshield.core.ShieldEventLog
 import com.antigravity.netflixadshield.core.WatchdogDecision
 import com.antigravity.netflixadshield.core.WatchdogDecisionEngine
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +63,7 @@ class NetflixWatchdogService : Service() {
     private var pollJob: Job? = null
     private var hasSeededInitialSample: Boolean = false
     private var lastNotificationStatus: String = ""
+    private var lastLoggedDecisionReason: String? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -69,6 +72,8 @@ class NetflixWatchdogService : Service() {
                     Log.d(TAG, "Screen OFF -> pause polling and turn Accessibility OFF")
                     stopPolling()
                     decisionEngine.onScreenOff()
+                    lastLoggedDecisionReason = decisionEngine.lastReason
+                    ShieldEventLog.record("WATCHDOG_OFF", "screen_off")
                     hasSeededInitialSample = false
                     applyToggle(enable = false, detectedPkg = null, statusLabel = "画面消灯中（ユーザー補助OFF・待機）")
                 }
@@ -186,14 +191,29 @@ class NetflixWatchdogService : Service() {
             false
         }
         val hasPipOrSession = liveWindow || activeMediaSession
+        val nowMs = SystemClock.elapsedRealtime()
+        val isAdActive = NetflixAdShieldService.isAdActive
 
         val decision = decisionEngine.onForegroundPackageSampled(
             latestResumedPackage = latestPkg,
-            hasActiveNetflixPipOrSession = hasPipOrSession
+            hasActiveNetflixPipOrSession = hasPipOrSession,
+            nowMs = nowMs,
+            isAdActive = isAdActive
         )
+        val reason = decisionEngine.lastReason
+        if (reason != lastLoggedDecisionReason &&
+            (reason.startsWith("WATCHDOG_OFF") || reason.startsWith("WATCHDOG_GRACE"))
+        ) {
+            lastLoggedDecisionReason = reason
+            ShieldEventLog.record(reason)
+        } else if (reason != lastLoggedDecisionReason) {
+            lastLoggedDecisionReason = reason
+        }
+
         val enable = (decision == WatchdogDecision.ENABLE)
         val statusText = when {
             decisionEngine.isBlockedPackage(latestPkg) -> "決済アプリ保護中（ユーザー補助OFF・安全）"
+            enable && reason.startsWith("WATCHDOG_GRACE") -> "Netflix PiP移行待機中（ユーザー補助ON）"
             enable && NetflixAdShieldService.isInPipMode -> "Netflix PiP 監視中（ユーザー補助ON）"
             enable -> "Netflix検知中（ユーザー補助ON）"
             else -> "監視中（ユーザー補助OFF・PayPay安全）"

@@ -146,4 +146,155 @@ class WatchdogDecisionEngineTest {
             engine.onForegroundPackageSampled(null, hasActiveNetflixPipOrSession = false)
         )
     }
+
+    @Test
+    fun grants3000msPipGraceOnNonPaymentAppTransitionThenDisables() {
+        val engine = WatchdogDecisionEngine(pipTransitionGraceMs = 3_000L)
+
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(netflix, nowMs = 9_000L)
+        )
+
+        // Transition to launcher at t=10_000 before PiP window is established -> keep ON (grace)
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = false, nowMs = 10_000L)
+        )
+        assertEquals("WATCHDOG_GRACE(launcher)", engine.lastReason)
+
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = false, nowMs = 11_500L)
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = false, nowMs = 12_999L)
+        )
+
+        // Exactly 3,000ms elapsed without PiP -> DISABLE
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = false, nowMs = 13_000L)
+        )
+        assertEquals("WATCHDOG_OFF(launcher)", engine.lastReason)
+    }
+
+    @Test
+    fun staysEnabledWhenPipAppearsDuring3000msGraceWindow() {
+        val engine = WatchdogDecisionEngine(pipTransitionGraceMs = 3_000L)
+        val chrome = "com.android.chrome"
+
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(netflix, nowMs = 9_000L)
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = false, nowMs = 10_000L)
+        )
+        // PiP window becomes visible inside the 3s grace window
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(launcher, hasActiveNetflixPipOrSession = true, nowMs = 11_500L)
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(chrome, hasActiveNetflixPipOrSession = true, nowMs = 20_000L)
+        )
+    }
+
+    @Test
+    fun disablesImmediatelyAt0msOnPayPayEvenDuringActiveAdAndGraceWindow() {
+        val engine = WatchdogDecisionEngine(pipTransitionGraceMs = 3_000L)
+
+        // Active ad transitions to launcher -> inside 3s grace
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(netflix, nowMs = 9_000L, isAdActive = true)
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(
+                launcher,
+                hasActiveNetflixPipOrSession = false,
+                nowMs = 10_000L,
+                isAdActive = true
+            )
+        )
+        assertEquals("WATCHDOG_GRACE(launcher)", engine.lastReason)
+
+        // PayPay launches during grace with active ad & PiP -> MUST disable immediately (0ms)
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(
+                paypay,
+                hasActiveNetflixPipOrSession = true,
+                nowMs = 10_500L,
+                isAdActive = true
+            )
+        )
+        assertEquals("WATCHDOG_OFF(paypay)", engine.lastReason)
+
+        // Direct Netflix -> PayPay with active ad -> MUST disable immediately (0ms)
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(netflix, nowMs = 19_000L, isAdActive = true)
+        )
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(
+                paypay,
+                hasActiveNetflixPipOrSession = false,
+                nowMs = 20_000L,
+                isAdActive = true
+            )
+        )
+        assertEquals("WATCHDOG_OFF(paypay)", engine.lastReason)
+    }
+
+    @Test
+    fun appliesGraceWhenAdIsActiveEvenIfTransitioningToChrome() {
+        val engine = WatchdogDecisionEngine(pipTransitionGraceMs = 3_000L)
+        val chrome = "com.android.chrome"
+
+        // Even if Netflix wasn't sampled immediately prior, isAdActive=true grants a single 3s grace window
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(
+                chrome,
+                hasActiveNetflixPipOrSession = false,
+                nowMs = 5_000L,
+                isAdActive = true
+            )
+        )
+        assertEquals(
+            WatchdogDecision.ENABLE,
+            engine.onForegroundPackageSampled(
+                chrome,
+                hasActiveNetflixPipOrSession = false,
+                nowMs = 7_999L,
+                isAdActive = true
+            )
+        )
+        // After grace expires without PiP, turns OFF and does not re-arm for the same ad
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(
+                chrome,
+                hasActiveNetflixPipOrSession = false,
+                nowMs = 8_000L,
+                isAdActive = true
+            )
+        )
+        assertEquals(
+            WatchdogDecision.DISABLE,
+            engine.onForegroundPackageSampled(
+                chrome,
+                hasActiveNetflixPipOrSession = false,
+                nowMs = 9_500L,
+                isAdActive = true
+            )
+        )
+    }
 }

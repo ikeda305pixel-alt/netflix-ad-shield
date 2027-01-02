@@ -422,4 +422,91 @@ class AdShieldStateMachineTest {
         assertEquals(DeactivateReason.SCREEN_OFF, (screenOff as ShieldAction.Deactivate).reason)
         assertFalse(screenOff.shouldAutoPause)
     }
+
+    @Test
+    fun holdsAdWith30sFallbackWhenEnteringPipWithoutParsedCountdown() {
+        val sm = AdShieldStateMachine(
+            endDebounceMs = 1800L,
+            maxShieldMs = 90_000L,
+            autoPauseOnAdEnd = true,
+            pipNoCountdownFallbackMs = 30_000L
+        )
+        // "広告 1/2" has no countdown duration
+        assertTrue(sm.onScan(nowMs = 1_000L, isNetflixForeground = true, detection = adHit, isPipMode = false) is ShieldAction.Activate)
+        assertEquals(ShieldPhase.AD_PLAYING, sm.currentPhase())
+
+        // Transitions to PiP with no ad node at t=2_000 -> arms 30s fallback (until t=32_000)
+        val firstPipHold = sm.onScan(nowMs = 2_000L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(firstPipHold is ShieldAction.Keep)
+        assertEquals("COUNTDOWN_NONE_FALLBACK_30S", sm.lastEventNote)
+
+        // Past normal 1800ms debounce (t=4_000) -> MUST still hold!
+        val holdAt4s = sm.onScan(nowMs = 4_000L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(holdAt4s is ShieldAction.Keep)
+        assertTrue((holdAt4s as ShieldAction.Keep).signal?.contains("残り約28秒") == true)
+
+        // Still inside 30s fallback at t=31_999
+        val holdAtEnd = sm.onScan(nowMs = 31_999L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(holdAtEnd is ShieldAction.Keep)
+
+        // Fallback expired at t=32_000; debounce runs 1800ms from last held tick (31_999 + 1800 = 33_799)
+        assertTrue(sm.onScan(nowMs = 32_000L, isNetflixForeground = true, detection = noAd, isPipMode = true) is ShieldAction.Keep)
+        assertTrue(sm.onScan(nowMs = 33_798L, isNetflixForeground = true, detection = noAd, isPipMode = true) is ShieldAction.Keep)
+
+        val ended = sm.onScan(nowMs = 33_799L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        assertTrue(ended is ShieldAction.Deactivate)
+        ended as ShieldAction.Deactivate
+        assertEquals(DeactivateReason.AD_ENDED, ended.reason)
+        assertTrue(ended.shouldAutoPause)
+        assertEquals(ShieldPhase.CONTENT, sm.currentPhase())
+    }
+
+    @Test
+    fun releasesNoCountdownPipFallbackImmediatelyOnMediaResumeOrPipCloseOrManualDismiss() {
+        val sm = AdShieldStateMachine(
+            endDebounceMs = 1800L,
+            maxShieldMs = 90_000L,
+            autoPauseOnAdEnd = true,
+            pipNoCountdownFallbackMs = 30_000L
+        )
+
+        // Case 1: MediaSession content resume cancels 30s fallback
+        sm.onScan(nowMs = 1_000L, isNetflixForeground = true, detection = adHit, isPipMode = false)
+        assertTrue(sm.onScan(nowMs = 2_000L, isNetflixForeground = true, detection = noAd, isPipMode = true) is ShieldAction.Keep)
+        val resumeTick = sm.onScan(
+            nowMs = 3_000L,
+            isNetflixForeground = true,
+            detection = noAd,
+            isPipMode = true,
+            mediaIndicatesContentResumed = true
+        )
+        assertTrue(resumeTick is ShieldAction.Keep)
+        assertEquals("MEDIA_RESUMED", sm.lastEventNote)
+
+        val endedAfterDebounce = sm.onScan(
+            nowMs = 3_800L,
+            isNetflixForeground = true,
+            detection = noAd,
+            isPipMode = true,
+            mediaIndicatesContentResumed = true
+        )
+        assertTrue(endedAfterDebounce is ShieldAction.Deactivate)
+        assertEquals(DeactivateReason.AD_ENDED, (endedAfterDebounce as ShieldAction.Deactivate).reason)
+
+        // Case 2: PiP close (isNetflixForeground=false) releases immediately without auto-pause
+        sm.onScan(nowMs = 10_000L, isNetflixForeground = true, detection = adHit, isPipMode = false)
+        sm.onScan(nowMs = 11_000L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        val appLeft = sm.onScan(nowMs = 11_500L, isNetflixForeground = false, detection = noAd, isPipMode = false)
+        assertTrue(appLeft is ShieldAction.Deactivate)
+        assertEquals(DeactivateReason.APP_LEFT, (appLeft as ShieldAction.Deactivate).reason)
+        assertFalse(appLeft.shouldAutoPause)
+
+        // Case 3: Manual dismiss releases immediately without auto-pause
+        sm.onScan(nowMs = 20_000L, isNetflixForeground = true, detection = adHit, isPipMode = false)
+        sm.onScan(nowMs = 21_000L, isNetflixForeground = true, detection = noAd, isPipMode = true)
+        val manual = sm.onManualDismiss(nowMs = 21_500L)
+        assertTrue(manual is ShieldAction.Deactivate)
+        assertEquals(DeactivateReason.MANUAL_DISMISS, (manual as ShieldAction.Deactivate).reason)
+        assertFalse(manual.shouldAutoPause)
+    }
 }

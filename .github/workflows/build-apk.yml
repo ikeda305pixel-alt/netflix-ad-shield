@@ -43,7 +43,7 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew testDebugUnitTest assembleDebug --stacktrace
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/netflix-ad-shield-v1.4.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/netflix-ad-shield-v1.4.1.apk
 
       - name: Clean up signing keystore
         if: always()
@@ -52,31 +52,32 @@ jobs:
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: netflix-ad-shield-v1.4.0.apk
-          path: app/build/outputs/apk/debug/netflix-ad-shield-v1.4.0.apk
+          name: netflix-ad-shield-v1.4.1.apk
+          path: app/build/outputs/apk/debug/netflix-ad-shield-v1.4.1.apk
           retention-days: 14
 
       - name: Create GitHub Release with APK
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.0
-          name: Netflix Ad Shield v1.4.0 (PiP小窓黒マスク＆PayPay保護両立対応)
+          tag_name: v1.4.1
+          name: Netflix Ad Shield v1.4.1 (PiP移行レース修正＆最前面黒マスク対応)
           body: |
-            ## Netflix Ad Shield v1.4.0
+            ## Netflix Ad Shield v1.4.1
 
-            ### 主な新機能・改善
-            - **PayPay両立モードの PiP 対応（決済アプリ最優先OFF維持）**:
-              - PayPay・楽天ペイ・d払い・銀行・証券・マイナポータル等の決済・金融アプリが前面に来たら、**PiP中であっても遅延なしで即座に AccessibilityService を OFF** に維持。
-              - ホーム画面や Chrome 等の非決済アプリ上では、Netflix の PiP ウィンドウ（またはアクティブな再生セッション）が存在する間は AccessibilityService を ON 維持します。
-            - **PiP 小窓ピンポイント黒マスク（Overlay追従）**:
-              - `AccessibilityService.getWindows()` と `TYPE_WINDOWS_CHANGED` で Netflix PiP ウィンドウの `boundsInScreen` を取得し、**小窓の矩形領域のみ**を黒マスク。
-              - `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE` により背面アプリ操作を妨げません。小窓の移動・リサイズにもリアルタイム追従します。
-            - **PiP 時の広告維持＆補助シグナル検知**:
-              - 全画面で広告検知後に PiP へ移行した場合、広告残り秒数のカウントダウン保持で終了までミュート＆小窓黒マスクを継続し、終了時は自動一時停止＆200ms遅延ミュート解除。
-              - 任意の「通知へのアクセス」を許可することで、`MediaSession` / 通知メタデータ（非シーク短尺・広告文言・本編復帰シグナル）による PiP 補助検知にも対応。
-            - **固定署名対応**: `v1.3.0` と同じ固定キーストアで署名されるため、Pixel 7a でアンインストール不要のまま上書き更新可能です。
-          files: app/build/outputs/apk/debug/netflix-ad-shield-v1.4.0.apk
+            ### 主な修正（Pixel 7a 実機フィードバック対応）
+            - **Watchdog の PiP 移行レース解消（非決済アプリ 3,000ms グレース期間）**:
+              - PayPay・楽天ペイ・d払い・銀行・証券等の決済・金融アプリは従来通り **0ms 即 OFF** を厳守。
+              - ホーム画面や Chrome 等の非決済アプリへ移った直後は最低 **3,000ms** の PiP 移行猶予を設け、PiP 確立やアクティブ広告状態（`isAdActive`）での切断を防止。
+            - **全画面広告 → PiP 移行時の保持フォールバック強化**:
+              - カウントダウン秒数を取得できなかった場合でも、PiP 移行直後に 1.8 秒で解除せず最大 **30 秒**のフォールバック保持を適用（本編復帰シグナル・PiP終了・手動解除で即終了）。
+              - PiP 移行フレームで一時的にウィンドウや `bounds` が欠落しても即破棄せず短時間保持（ウィンドウ 800ms / 矩形 500ms）し、`AdCountdownParser` も日本語／英語表記を拡張。
+            - **PiP 小窓より確実に前面へ描画（`TYPE_ACCESSIBILITY_OVERLAY`）**:
+              - `NetflixAdShieldService` 自身のコンテキストで `TYPE_ACCESSIBILITY_OVERLAY` を描画し、Android のシステム PiP ウィンドウより前面に黒マスクを表示（`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE` 維持、失敗時のみ `TYPE_APPLICATION_OVERLAY` へフォールバック）。
+            - **直近の動作・解除理由（最新5件）表示**:
+              - メイン画面の PayPay 両立モードカード内に最新5件のイベント履歴（`WATCHDOG_OFF` / `WATCHDOG_GRACE` / `PIP_BOUNDS_NULL` / `COUNTDOWN_NONE_FALLBACK_30S` / `PIP_MASK_SHOWN` 等）を表示。
+            - **固定署名対応**: `v1.4.0` と同じ固定キーストアで署名されるため、Pixel 7a でアンインストール不要のまま上書き更新可能です。
+          files: app/build/outputs/apk/debug/netflix-ad-shield-v1.4.1.apk
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

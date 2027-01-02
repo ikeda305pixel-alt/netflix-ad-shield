@@ -8,6 +8,7 @@
     <string name="cover_force_dismiss">強制解除（1タップ）</string>
     <string name="diag_pill_label">ログ採取</string>
     <string name="diag_log_empty">まだ診断スナップショットはありません。</string>
+    <string name="recent_events_empty">まだイベントはありません</string>
     <string name="watchdog_channel_name">自動切替監視（PayPay両立モード）</string>
     <string name="watchdog_channel_desc">Netflix表示中のみユーザー補助をONにし、他アプリ移動時に即OFFへ戻すための常駐通知です。</string>
     <string name="watchdog_notif_title">Netflix Ad Shield（PayPay両立モード）</string>
